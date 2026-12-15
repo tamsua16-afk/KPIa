@@ -4011,7 +4011,7 @@
 
       u.password = newPass;
       u.pwdChanged = cleanPwdStr(newPass) !== 'password123';
-      u._updatedAt = Date.now();
+      u._updatedAt = nextTs();
       if (!isPreviewTab() && u.id === S.currentUserId) {
         setSavedAuthSession(u);
       }
@@ -4023,15 +4023,17 @@
   }
 
   /* ---------- Màn hình Đăng nhập ---------- */
-  function setLoginError(msg = '') {
+  function setLoginError(msg = '', isSuccess = false) {
     const errEl = $('#login-error');
     if (!errEl) return;
     if (!msg) {
       errEl.hidden = true;
       errEl.textContent = '';
+      errEl.classList.remove('success');
     } else {
       errEl.hidden = false;
       errEl.textContent = msg;
+      errEl.classList.toggle('success', Boolean(isSuccess));
     }
   }
 
@@ -4089,9 +4091,85 @@
 
   function setLoginBusy(busy) {
     const btn = $('#btn-do-login');
-    if (!btn) return;
-    btn.disabled = busy;
-    btn.textContent = busy ? 'Đang kiểm tra...' : 'Đăng nhập';
+    if (btn) {
+      btn.disabled = busy;
+      btn.textContent = busy ? 'Đang kiểm tra...' : 'Đăng nhập';
+    }
+    const resetBtn = $('#btn-staff-reset-pwd');
+    if (resetBtn) resetBtn.disabled = busy;
+  }
+
+  async function handleStaffResetPassword() {
+    if (loginInFlight) return false;
+    setLoginError('');
+    const emailInp = $('#login-email');
+    const rawEmail = String(emailInp?.value || '').trim();
+    const cleanEmail = rawEmail.replace(/[\s\u200B-\u200D\uFEFF]/g, '').toLowerCase();
+
+    if (!cleanEmail) {
+      const msg = '⚠️ Vui lòng nhập Email công việc của bạn trước khi đặt lại mật khẩu mặc định!';
+      setLoginError(msg);
+      toast(msg, true);
+      emailInp?.focus();
+      return false;
+    }
+
+    loginInFlight = true;
+    setLoginBusy(true);
+    let serverOk = false;
+    try {
+      serverOk = await syncFromServer({ force: true });
+    } finally {
+      loginInFlight = false;
+      setLoginBusy(false);
+    }
+
+    const candidates = findUsersByEmailInput(cleanEmail);
+    if (!candidates.length) {
+      const serverNote = serverOk ? '' : ' (Không kết nối được máy chủ để tải danh sách tài khoản mới nhất.)';
+      const msg = `❌ Email "${rawEmail}" không tồn tại trong hệ thống! Vui lòng kiểm tra lại chính tả hoặc liên hệ Admin.${serverNote}`;
+      setLoginError(msg);
+      toast('Email không tồn tại trong hệ thống!', true);
+      return false;
+    }
+
+    const staffTarget = candidates.find(x => x.role === 'staff') || null;
+    if (!staffTarget) {
+      const msg = '🔒 Tính năng tự đặt lại mật khẩu mặc định chỉ áp dụng cho tài khoản Staff. Với tài khoản Admin/Manager/Leader, vui lòng liên hệ Admin.';
+      setLoginError(msg);
+      toast('Chỉ tài khoản Staff mới được tự đặt lại mật khẩu tại màn hình đăng nhập!', true);
+      return false;
+    }
+
+    if (!confirm(`Xác nhận đặt lại mật khẩu cho tài khoản Staff "${staffTarget.name}" (${staffTarget.email}) về mật khẩu mặc định "password123"?`)) {
+      return false;
+    }
+
+    loginInFlight = true;
+    setLoginBusy(true);
+    try {
+      const liveUser = S.users.find(x => x.id === staffTarget.id) || staffTarget;
+      liveUser.password = 'password123';
+      liveUser.pwdChanged = false;
+      liveUser._updatedAt = nextTs();
+      S.updatedAt = nextTs();
+      setDirty(true);
+      try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
+      await pushServer();
+    } finally {
+      loginInFlight = false;
+      setLoginBusy(false);
+    }
+
+    const pwdInp = $('#login-password');
+    if (pwdInp) {
+      pwdInp.value = '';
+      pwdInp.focus();
+    }
+    const okMsg = `✅ Đã đặt lại mật khẩu cho ${staffTarget.name} (${staffTarget.email}) về mặc định: password123. Vui lòng đăng nhập lại!`;
+    setLoginError(okMsg, true);
+    toast(`Đã đặt lại mật khẩu của ${staffTarget.name} về "password123"`);
+    return true;
   }
 
   let loginInFlight = false;
@@ -5798,6 +5876,9 @@
         break;
       case 'close-login':
         hideLoginOverlay();
+        break;
+      case 'staff-reset-pwd':
+        handleStaffResetPassword();
         break;
       case 'toggle-month-menu': toggleMonthMenu(); break;
       case 'close-month-menu': toggleMonthMenu(false); break;
