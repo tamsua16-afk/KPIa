@@ -1891,15 +1891,15 @@
     return `<div class="table-wrap"><table class="kpi-table">
       <colgroup>
         <col style="width: 76px">
-        <col style="min-width: 280px; width: 30%">
-        <col style="width: 130px">
-        <col style="width: 82px">
-        <col style="width: 135px">
-        <col style="width: 115px">
+        <col style="min-width: 280px; width: 28%">
         <col style="width: 145px">
-        <col style="width: 88px">
-        <col style="width: 125px">
-        <col style="width: 92px">
+        <col style="width: 105px">
+        <col style="width: 145px">
+        <col style="width: 118px">
+        <col style="width: 150px">
+        <col style="width: 96px">
+        <col style="width: 135px">
+        <col style="width: 104px">
       </colgroup>
       <thead><tr>
         <th class="col-source">Nguồn</th>
@@ -2327,17 +2327,17 @@
       </div>
       <div class="table-wrap"><table class="kpi-table">
         <colgroup>
-          <col style="min-width: 280px; width: 28%">
-          <col style="width: 90px">
-          <col style="width: 130px">
-          <col style="width: 82px">
-          <col style="width: 125px">
-          <col style="width: 115px">
+          <col style="min-width: 280px; width: 26%">
+          <col style="width: 95px">
           <col style="width: 145px">
-          <col style="width: 88px">
-          <col style="width: 125px">
-          <col style="width: 100px">
-          <col style="width: 92px">
+          <col style="width: 105px">
+          <col style="width: 130px">
+          <col style="width: 118px">
+          <col style="width: 150px">
+          <col style="width: 96px">
+          <col style="width: 135px">
+          <col style="width: 112px">
+          <col style="width: 104px">
         </colgroup>
         <thead><tr>
           <th class="col-kpi">KPI Tổng IID & Mô tả</th>
