@@ -256,6 +256,16 @@
           u.deptId = e.deptId;
           if (validDeptIds.has(e.deptId)) mSet.add(e.deptId);
         }
+        // Đồng bộ triệt để vai trò, họ tên, chức danh từ tài khoản phân quyền sang hồ sơ nhân sự
+        if (u.role && u.role !== 'admin') e.role = u.role;
+        if (u.name) e.name = u.name;
+        if (u.title) e.title = u.title;
+      }
+      // Nếu tài khoản đang được gán là managerId của bộ phận nào mà chưa có managedDeptIds tường minh thì tự bổ sung
+      if (!Array.isArray(u.managedDeptIds) && (u.role === 'manager' || u.role === 'leader')) {
+        d.depts.forEach(dep => {
+          if (dep.managerId === u.id && validDeptIds.has(dep.id)) mSet.add(dep.id);
+        });
       }
       u.managedDeptIds = [...mSet];
       if (e) e.managedDeptIds = [...mSet];
@@ -599,13 +609,37 @@
      - Cơ chế an toàn đa người dùng:
        + save(true) → Lưu ngay localStorage, đánh dấu dirty, sau đó tải bản mới nhất từ Server/Cloud, HỢP NHẤT (merge) theo từng KPI/nhân sự rồi mới đẩy lên.
        + syncFromServer() → Chỉ tải dữ liệu mới hơn từ Server/Cloud về máy (nếu máy đang có thay đổi chưa đồng bộ thì hợp nhất thay vì ghi đè). */
-  const SYNC = { ok: null, lastError: '', warned: false, pushing: null, pending: false, phpDisabled: false, dirty: isDirty(), replacePending: false };
+  const SYNC = {
+    ok: null, lastError: '', warned: false, pushing: null, pending: false,
+    phpDisabled: false, dirty: isDirty(), replacePending: false,
+    lastNtfyId: '', backoffUntil: 0, pushTimer: null, retryTimer: null, lastFocusSyncAt: 0
+  };
   const CLOUD_KV_BASE = 'https://keyvalue.immanuel.co/api/KeyVal';
   const CLOUD_APP_KEY = 'tenten_kpi27_iid_prod_v3';
   const CLOUD_NTFY_TOPIC = 'tenten_kpi2027_iid_blob_v3';
 
   function apiUrl(qs = '') {
     return 'api.php' + (qs ? '?' + qs : '');
+  }
+
+  async function fetchWithTimeout(url, opts = {}, timeoutMs = 10000) {
+    if (typeof AbortController === 'undefined') return fetch(url, opts);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...opts, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function scheduleDirtyRetry(delayMs = 12000) {
+    if (SYNC.retryTimer) return;
+    const wait = Math.max(5000, delayMs);
+    SYNC.retryTimer = setTimeout(() => {
+      SYNC.retryTimer = null;
+      if (isDirty() && !SYNC.pushing) pushServer({ immediate: true });
+    }, wait);
   }
 
   async function gzEncodeB64Url(str) {
@@ -659,41 +693,53 @@
 
   async function cloudPush(rawJson, updatedAt) {
     const ts = updatedAt || Date.now();
-    let ntfyId = 'none';
-    const nr = await fetch(`https://ntfy.sh/${CLOUD_NTFY_TOPIC}`, {
-      method: 'PUT',
-      headers: { 'Filename': 'kpi_store.json', 'Title': String(ts) },
-      body: rawJson
-    });
-    if (nr.ok) {
-      const nj = await nr.json();
-      if (nj?.id) ntfyId = nj.id;
+    const attemptPut = async () => {
+      const nr = await fetchWithTimeout(`https://ntfy.sh/${CLOUD_NTFY_TOPIC}`, {
+        method: 'PUT',
+        headers: { 'Filename': 'kpi_store.json', 'Title': String(ts) },
+        body: rawJson
+      }, 12000);
+      if (nr.ok) {
+        const nj = await nr.json();
+        if (nj?.id) return { ok: true, id: nj.id };
+      }
+      const retrySec = Math.min(30, Math.max(3, parseInt(nr.headers?.get?.('Retry-After') || '0', 10) || (nr.status === 429 ? 10 : 5)));
+      return { ok: false, status: nr.status, retrySec };
+    };
+
+    let res = await attemptPut();
+    if (!res.ok && res.status === 429 && res.retrySec <= 6) {
+      await new Promise(r => setTimeout(r, res.retrySec * 1000));
+      res = await attemptPut();
     }
-    if (ntfyId === 'none') {
-      throw new Error('Không tải được gói đồng bộ lên Cloud');
+    if (!res.ok) {
+      if (res.status === 429) {
+        const waitMs = Math.max(10000, (res.retrySec || 10) * 1000);
+        SYNC.backoffUntil = Date.now() + waitMs;
+        scheduleDirtyRetry(waitMs + 1000);
+        throw new Error(`Máy chủ Cloud tạm giới hạn tốc độ (HTTP 429), hệ thống sẽ tự động đồng bộ lại sau ${Math.ceil(waitMs / 1000)} giây`);
+      }
+      throw new Error(`Không tải được gói đồng bộ lên Cloud (HTTP ${res.status || 'network'})`);
     }
 
-    // Lưu dự phòng meta & backup chunks lên keyvalue ở chế độ nền (best-effort, KHÔNG báo lỗi nếu keyvalue 503)
-    const fastMeta = `v3_${ts}_0_${ntfyId}`;
-    fetch(`${CLOUD_KV_BASE}/UpdateValue/${CLOUD_APP_KEY}/meta/${fastMeta}`, { method: 'POST' })
-      .then(mr => {
-        if (!mr.ok) return;
-        pushBackupChunks(rawJson).then(cnt => {
-          if (cnt > 0 && S.updatedAt === ts) {
-            fetch(`${CLOUD_KV_BASE}/UpdateValue/${CLOUD_APP_KEY}/meta/v3_${ts}_${cnt}_${ntfyId}`, { method: 'POST' }).catch(() => {});
-          }
-        });
-      })
-      .catch(() => {});
-
-    return { ok: true, ntfyId };
+    SYNC.lastNtfyId = res.id;
+    SYNC.backoffUntil = 0;
+    return { ok: true, ntfyId: res.id };
   }
 
   async function cloudPullMeta() {
+    if (SYNC.backoffUntil && Date.now() < SYNC.backoffUntil) {
+      return { empty: false, rateLimited: true };
+    }
     const nowSec = Math.floor(Date.now() / 1000);
-    // Ưu tiên đọc trực tiếp từ luồng ntfy (nhanh, ổn định, không bị chặn khi keyvalue 503)
+    // Ưu tiên đọc trực tiếp từ luồng ntfy (nhanh, có timeout tránh treo)
     try {
-      const r2 = await fetch(`https://ntfy.sh/${CLOUD_NTFY_TOPIC}/json?poll=1&since=all&_t=${Date.now()}`, { cache: 'no-store' });
+      const r2 = await fetchWithTimeout(`https://ntfy.sh/${CLOUD_NTFY_TOPIC}/json?poll=1&since=all&_t=${Date.now()}`, { cache: 'no-store' }, 8000);
+      if (r2.status === 429) {
+        const retrySec = Math.min(60, Math.max(10, parseInt(r2.headers?.get?.('Retry-After') || '15', 10) || 15));
+        SYNC.backoffUntil = Date.now() + retrySec * 1000;
+        return { empty: false, rateLimited: true };
+      }
       if (r2.ok) {
         const txt = (await r2.text()).trim();
         if (txt) {
@@ -720,9 +766,9 @@
       }
     } catch (_) {}
 
-    // Dự phòng: đọc con trỏ meta từ keyvalue nếu luồng ntfy đã hết hạn lưu tạm
+    // Dự phòng: đọc con trỏ meta từ keyvalue (timeout ngắn 4s để không bao giờ treo)
     try {
-      const r = await fetch(`${CLOUD_KV_BASE}/GetValue/${CLOUD_APP_KEY}/meta?_t=${Date.now()}`, { cache: 'no-store' });
+      const r = await fetchWithTimeout(`${CLOUD_KV_BASE}/GetValue/${CLOUD_APP_KEY}/meta?_t=${Date.now()}`, { cache: 'no-store' }, 4000);
       if (r.ok) {
         const raw = (await r.json()) || '';
         if (raw && String(raw).startsWith('v3_')) {
@@ -741,10 +787,13 @@
       : (meta.ntfyId && meta.ntfyId !== 'none' ? [meta.ntfyId] : []);
     for (const id of ids) {
       try {
-        const r = await fetch(`https://ntfy.sh/file/${id}.json?_t=${meta.updatedAt || Date.now()}`, { cache: 'no-store' });
+        const r = await fetchWithTimeout(`https://ntfy.sh/file/${id}.json?_t=${meta.updatedAt || Date.now()}`, { cache: 'no-store' }, 10000);
         if (r.ok) {
           const d = await r.json();
-          if (valid(d)) return d;
+          if (valid(d)) {
+            SYNC.lastNtfyId = id;
+            return d;
+          }
         }
       } catch (_) {}
     }
@@ -757,7 +806,7 @@
           const idxs = [];
           for (let i = b; i < end; i++) idxs.push(i);
           const vals = await Promise.all(idxs.map(i =>
-            fetch(`${CLOUD_KV_BASE}/GetValue/${CLOUD_APP_KEY}/c${i}?_t=${meta.updatedAt}`, { cache: 'no-store' }).then(r => r.json())
+            fetchWithTimeout(`${CLOUD_KV_BASE}/GetValue/${CLOUD_APP_KEY}/c${i}?_t=${meta.updatedAt}`, { cache: 'no-store' }, 4000).then(r => r.json())
           ));
           vals.forEach((v, k) => { chunks[b + k] = v || ''; });
         }
@@ -769,7 +818,7 @@
       } catch (_) {}
     }
     // Dự phòng cuối: tải từ file data/default_store.json đi kèm trên Hosting
-    const rf = await fetch(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' });
+    const rf = await fetchWithTimeout(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' }, 8000);
     if (rf.ok) {
       const df = await rf.json();
       if (valid(df)) return df;
@@ -831,12 +880,12 @@
 
     if (!SYNC.phpDisabled) {
       try {
-        const res = await fetch(apiUrl(), {
+        const res = await fetchWithTimeout(apiUrl(), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: rawJson,
           cache: 'no-store'
-        });
+        }, 10000);
         const data = await readJsonResponse(res);
         if (res.ok && data.ok) {
           SYNC.ok = true;
@@ -845,7 +894,6 @@
           SYNC.replacePending = false;
           if (!SYNC.pending && S.updatedAt === pushedTs) setDirty(false);
           else SYNC.pending = true;
-          cloudPush(rawJson, pushedTs).catch(() => {});
           if (mergedFromRemote && isLoggedIn && !isUserEditing()) {
             updateBadge();
             updateUserWidget();
@@ -853,7 +901,7 @@
           }
           return { ok: true };
         }
-        SYNC.phpDisabled = true;
+        if (res.status === 404 || res.status === 405) SYNC.phpDisabled = true;
       } catch (e) {
         if (e.message === 'PHP_DISABLED') SYNC.phpDisabled = true;
       }
@@ -875,12 +923,28 @@
       return { ok: true };
     } catch (e) {
       reportSyncError(e.message || 'Không kết nối được máy chủ đồng bộ');
+      scheduleDirtyRetry(12000);
       return { ok: false, error: SYNC.lastError };
     }
   }
 
+  // Gộp các lần lưu liên tiếp (debounce nhẹ 900ms để tránh gửi dồn nhiều request gây HTTP 429)
+  function schedulePush(immediate = false) {
+    if (immediate) {
+      if (SYNC.pushTimer) { clearTimeout(SYNC.pushTimer); SYNC.pushTimer = null; }
+      return pushServer();
+    }
+    if (SYNC.pushTimer) clearTimeout(SYNC.pushTimer);
+    SYNC.pushTimer = setTimeout(() => {
+      SYNC.pushTimer = null;
+      pushServer();
+    }, 900);
+    return Promise.resolve({ ok: true, queued: true });
+  }
+
   // Gộp các lần lưu liên tiếp, luôn đẩy bản mới nhất
   async function pushServer() {
+    if (SYNC.pushTimer) { clearTimeout(SYNC.pushTimer); SYNC.pushTimer = null; }
     if (SYNC.pushing) {
       SYNC.pending = true;
       return SYNC.pushing;
@@ -906,26 +970,33 @@
   async function fetchRemoteState(localTs, force = false) {
     if (!SYNC.phpDisabled) {
       try {
-        const res = await fetch(apiUrl('_t=' + Date.now()), { cache: 'no-store' });
+        const res = await fetchWithTimeout(apiUrl('_t=' + Date.now()), { cache: 'no-store' }, 8000);
         const data = await readJsonResponse(res);
         if (res.ok && (data?.empty || valid(data))) {
           return { source: 'php', empty: Boolean(data.empty), updatedAt: +data.updatedAt || 0, data: data.empty ? null : data };
         }
-        SYNC.phpDisabled = true;
-      } catch (_) {
-        SYNC.phpDisabled = true;
+        if (res.status === 404 || res.status === 405) SYNC.phpDisabled = true;
+      } catch (e) {
+        if (e.message === 'PHP_DISABLED') SYNC.phpDisabled = true;
       }
     }
     const meta = await cloudPullMeta();
+    if (meta.rateLimited) {
+      return { source: 'cloud', empty: false, rateLimited: true, updatedAt: localTs || 0, data: null };
+    }
     if (meta.empty) {
       try {
-        const rf = await fetch(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' });
+        const rf = await fetchWithTimeout(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' }, 8000);
         if (rf.ok) {
           const df = await rf.json();
           if (valid(df)) return { source: 'static', empty: false, updatedAt: +df.updatedAt || 1, data: df };
         }
       } catch (_) {}
       return { source: 'cloud', empty: true, updatedAt: 0, data: null };
+    }
+    // Tránh tải lại cùng một gói ntfyId đã đồng bộ rồi (giảm 50% số request lên ntfy.sh)
+    if (meta.ntfyId && SYNC.lastNtfyId && meta.ntfyId === SYNC.lastNtfyId) {
+      return { source: 'cloud', empty: false, updatedAt: meta.updatedAt, data: null };
     }
     if (!force && localTs > 0 && localTs >= meta.updatedAt) {
       return { source: 'cloud', empty: false, updatedAt: meta.updatedAt, data: null };
@@ -1105,7 +1176,7 @@
     const realU = authUser();
     if (realU) S.currentUserId = realU.id;
     try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) { toast('Không lưu được dữ liệu vào trình duyệt', true); }
-    if (syncRemote && isLoggedIn) pushServer();
+    if (syncRemote && isLoggedIn) schedulePush(false);
     updateBadge();
     updateUserWidget();
   }
@@ -2317,8 +2388,8 @@
         { title: 'Nhận từ KPI Tổng IID', cls: 'iid', tag: 'IID', items: items.filter(i => i.kind === 'iid').map(i => ({ ...i, actions: canManage ? `<button class="icon-btn" title="Sửa liên kết" data-action="dept-links" data-eid="${d.id}">⚙</button>` : '' })) },
         { title: 'KPI riêng của bộ phận', cls: 'dept', tag: 'Bộ phận', items: d.kpis.map(k => ({ kind: 'own', kpi: k, weight: k.weight, link: linkName(k.linkTo), actions: kpiActions('dept', d.id, k.id) })) }
       ];
-      const members = getVisibleEmps().filter(e => e.deptId === d.id);
-      const totalDeptEmps = S.emps.filter(e => e.deptId === d.id).length;
+      const members = getVisibleEmps().filter(e => empDeptIds(e).includes(d.id));
+      const totalDeptEmps = S.emps.filter(e => empDeptIds(e).includes(d.id)).length;
       detail = `
       <section class="card mt">
         <div class="card-head" style="flex-wrap:wrap">
@@ -2326,6 +2397,7 @@
           <div><h2 style="font-size:17px">${esc(d.name)}</h2><div class="small muted">Trưởng bộ phận: ${esc(d.leader || '—')} · ${totalDeptEmps} nhân sự</div></div>
           <span class="spacer"></span>
           ${canManage ? `
+            <button class="btn ghost sm" data-action="team-staff-modal" data-eid="${d.id}">👥 Quản lý nhân sự nhóm</button>
             <button class="btn ghost sm" data-action="edit-dept" data-eid="${d.id}">✎ Sửa BP</button>
             <button class="btn ghost sm" data-action="dept-links" data-eid="${d.id}">⚙ Liên kết KPI IID</button>
             <button class="btn ghost sm" data-action="monthly-kpi-modal" data-scope="dept" data-eid="${d.id}">📅 Set KPI theo tháng</button>
@@ -2407,11 +2479,11 @@
           <div><h2 style="font-size:17px">${esc(e.name)}</h2><div class="small muted">${esc(e.title || '—')} · ${deptTagsHtml} · <span class="role-pill ${e.role || 'staff'}">${ROLES[e.role || 'staff']?.badge}</span></div></div>
           <span class="spacer"></span>
           ${canManage ? `
-            ${isAdm() || (curUser().role === 'manager' && isSubordinateEmp(curUser(), e)) ? `<button class="btn ghost sm" data-action="edit-emp" data-eid="${e.id}">✎ Sửa thông tin</button>` : ''}
+            ${isAdm() || ((curUser().role === 'manager' || curUser().role === 'leader') && isSubordinateEmp(curUser(), e)) ? `<button class="btn ghost sm" data-action="edit-emp" data-eid="${e.id}">✎ Sửa thông tin</button>` : ''}
             <button class="btn ghost sm" data-action="emp-links" data-eid="${e.id}">⚙ Liên kết KPI</button>
             <button class="btn sm" style="background:var(--teal);border-color:var(--teal)" data-action="monthly-kpi-modal" data-scope="emp" data-eid="${e.id}">📅 Set KPI theo tháng</button>
             <button class="btn sm" data-action="add-kpi" data-scope="emp" data-eid="${e.id}">＋ KPI cá nhân</button>
-            ${isAdm() ? `<button class="btn ghost sm danger-hover" data-action="del-emp" data-eid="${e.id}">🗑</button>` : ''}
+            ${isAdm() || ((curUser().role === 'manager' || curUser().role === 'leader') && isSubordinateEmp(curUser(), e)) ? `<button class="btn ghost sm danger-hover" data-action="del-emp" data-eid="${e.id}" title="Xóa nhân sự khỏi nhóm & danh sách tổng">🗑</button>` : ''}
           ` : '<span class="tag">Chế độ xem</span>'}
         </div>
         <div class="grid g-4">
@@ -2452,7 +2524,8 @@
       ${tabs ? `<div class="tabs">${tabs}</div>` : `<span class="small muted">Danh sách nhân sự thuộc ${esc(myDepts[0]?.name || 'đơn vị')}</span>`}
       <span class="spacer"></span>
       ${visibleEmps.length ? `<button class="btn ghost" data-action="goto-track-targets" data-level="emp">📅 Bảng Set KPI tháng (Toàn bộ cá nhân)</button>` : ''}
-      ${isAdm() || curUser().role === 'manager' ? '<button class="btn" data-action="add-emp" id="btn-add-emp">＋ Thêm nhân sự</button>' : ''}
+      ${isAdm() || curUser().role === 'manager' || curUser().role === 'leader' ? `<button class="btn ghost" data-action="team-staff-modal" data-eid="${esc(UI.empFilter !== 'all' ? UI.empFilter : (myDepts[0]?.id || ''))}">👥 Quản lý nhân sự Team</button>` : ''}
+      ${isAdm() || curUser().role === 'manager' || curUser().role === 'leader' ? '<button class="btn" data-action="add-emp" id="btn-add-emp">＋ Thêm nhân sự</button>' : ''}
     </div>
     ${contentHtml}`;
   }
@@ -3927,6 +4000,7 @@
 
     f._kpiModalWired = false;
     f._monthlyModalWired = false;
+    f._tsWired = false;
     f.innerHTML = html + actionsHtml;
     modalSubmit = isViewOnly ? null : onSubmit;
     modalInput = onInput || null;
@@ -4409,7 +4483,7 @@
       target.role = role;
       target.deptId = primaryDept;
       target.managedDeptIds = managedDeptIds;
-      target._updatedAt = Date.now();
+      target._updatedAt = nextTs();
       linkUserToEmp(target);
       computeRollups();
       save(); render();
@@ -4482,7 +4556,7 @@
         ? (rawPwdInput ? (rawPwdInput !== 'password123') : Boolean(target.pwdChanged || isUserPasswordChanged(target)))
         : (finalPassword !== 'password123');
 
-      const patch = { name, email, password: finalPassword, pwdChanged: finalPwdChanged, role: v.role, title: String(v.title || '').trim(), deptId: primaryDept, managedDeptIds, _updatedAt: Date.now() };
+      const patch = { name, email, password: finalPassword, pwdChanged: finalPwdChanged, role: v.role, title: String(v.title || '').trim(), deptId: primaryDept, managedDeptIds, _updatedAt: nextTs() };
       let acc;
       if (target) {
         Object.assign(target, patch);
@@ -4550,7 +4624,7 @@
     e.name = u.name;
     e.title = u.title;
     e.role = u.role;
-    e._updatedAt = Date.now();
+    e._updatedAt = nextTs();
 
     // Cập nhật thông tin Manager / Leader phụ trách trên các Bộ phận (thêm vào team mới và gỡ khỏi team đã bỏ chọn)
     const isDeptHead = u.role === 'manager' || u.role === 'leader';
@@ -4559,7 +4633,7 @@
         if (!d.leader || d.managerId === u.id || d.id === u.deptId) {
           d.leader = u.name;
           d.managerId = u.id;
-          d._updatedAt = Date.now();
+          d._updatedAt = nextTs();
         }
       } else if (d.managerId === u.id || (d.leader && u.name && d.leader.trim().toLowerCase() === u.name.trim().toLowerCase())) {
         // Tìm xem có Leader hoặc Manager nào khác đang phụ trách bộ phận này không
@@ -4568,7 +4642,7 @@
           S.users.find(o => o.id !== u.id && o.role === 'manager' && Array.isArray(o.managedDeptIds) && o.managedDeptIds.includes(d.id));
         d.managerId = otherHead ? otherHead.id : null;
         d.leader = otherHead ? otherHead.name : '';
-        d._updatedAt = Date.now();
+        d._updatedAt = nextTs();
       }
     });
     return moved;
@@ -4592,7 +4666,7 @@
       u.name = e.name;
       u.title = e.title;
       if (u.role !== 'admin') u.role = e.role || u.role;
-      u._updatedAt = Date.now();
+      u._updatedAt = nextTs();
       linkUserToEmp(u);
     });
   }
@@ -5606,31 +5680,62 @@
   }
 
   function empModal(id) {
+    const u = curUser();
     const old = id ? empById(id) : null;
-    const e = old || { name: '', title: '', role: 'staff', deptId: UI.empFilter !== 'all' ? UI.empFilter : S.depts[0]?.id };
-    if (!S.depts.length) { toast('Cần tạo bộ phận trước khi thêm nhân sự', true); return; }
+    if (old && !isAdm() && !isSubordinateEmp(u, old)) {
+      toast('Bạn chỉ được phép sửa thông tin nhân sự cấp dưới trực thuộc!', true);
+      return;
+    }
+    if (!old && !isAdm() && u.role !== 'manager' && u.role !== 'leader') {
+      toast('Chỉ Admin, Manager hoặc Leader mới có quyền thêm nhân sự!', true);
+      return;
+    }
+    const allowedDepts = isAdm() ? S.depts : getVisibleDepts();
+    if (!allowedDepts.length) { toast('Cần tạo hoặc được phân quyền bộ phận trước khi thêm nhân sự', true); return; }
+    const defaultDept = (UI.empFilter !== 'all' && allowedDepts.some(d => d.id === UI.empFilter)) ? UI.empFilter : allowedDepts[0]?.id;
+    const e = old || { name: '', title: '', role: 'staff', deptId: defaultDept };
+    const linkedU = old ? S.users.find(x => x.empId === old.id || String(x.name || '').trim().toLowerCase() === String(old.name || '').trim().toLowerCase()) : null;
     const curManaged = old ? empDeptIds(old) : (e.deptId ? [e.deptId] : []);
-    const canAssignMultiTeams = isAdm() || curUser().role === 'manager';
-    openModal(old ? '✎ Sửa nhân sự' : '＋ Thêm nhân sự', `
-      ${field('Họ tên *', `<input type="text" name="name" required value="${esc(e.name)}" id="f-emp-name">`, true)}
-      ${field('Chức danh', `<input type="text" name="title" value="${esc(e.title)}">`)}
+    const canAssignMultiTeams = isAdm();
+    const allowedRoles = isAdm()
+      ? Object.values(ROLES)
+      : (u.role === 'manager' ? [ROLES.staff, ROLES.leader] : [ROLES.staff]);
+
+    openModal(old ? '✎ Sửa nhân sự' : '＋ Thêm nhân sự mới', `
+      ${field('Họ tên *', `<input type="text" name="name" required value="${esc(e.name)}" id="f-emp-name" placeholder="VD: Nguyễn Văn A">`, true)}
+      ${field('Email công việc (tự động cấp tài khoản đăng nhập)', `<input type="email" name="email" value="${esc(linkedU?.email || '')}" placeholder="VD: an.nv@runsystem.net">`, true, 'Nhập email để đồng bộ ngay lên danh sách Phân quyền & Người dùng (mật khẩu mặc định: password123).')}
+      ${field('Chức danh', `<input type="text" name="title" value="${esc(e.title)}" placeholder="VD: Sales Executive">`)}
       ${field('Vai trò phân quyền', `<select name="role">
-        ${Object.values(ROLES).map(r => opt(r.id, `${r.badge} (${r.title})`, (e.role || 'staff') === r.id)).join('')}
+        ${allowedRoles.map(r => opt(r.id, `${r.badge} (${r.title})`, (e.role || 'staff') === r.id)).join('')}
       </select>`)}
-      ${field('Bộ phận trực thuộc chính', `<select name="deptId">${S.depts.map(d => opt(d.id, d.name, d.id === e.deptId)).join('')}</select>`)}
+      ${field('Bộ phận / Team trực thuộc', `<select name="deptId">${allowedDepts.map(d => opt(d.id, d.name, d.id === e.deptId)).join('')}</select>`, !canAssignMultiTeams)}
       ${canAssignMultiTeams ? buildManagedDeptsFieldHtml(curManaged, e.deptId) : ''}
     `, (fd, f) => {
       const v = Object.fromEntries(fd);
-      if (!v.name.trim()) { toast('Vui lòng nhập họ tên', true); return false; }
+      const name = String(v.name || '').trim();
+      const email = String(v.email || '').replace(/[\s\u200B-\u200D\uFEFF]/g, '').toLowerCase();
+      if (!name) { toast('Vui lòng nhập họ tên', true); return false; }
+      if (email && !email.includes('@')) { toast('Email công việc không hợp lệ!', true); return false; }
+
+      const roleVal = allowedRoles.some(r => r.id === v.role) ? v.role : 'staff';
       const { primaryDept: resolvedPrimary, managedDeptIds } = canAssignMultiTeams
-        ? resolveManagedDeptsFromForm(fd, f, v.role === 'admin')
-        : { primaryDept: v.deptId || S.depts[0]?.id, managedDeptIds: [v.deptId || S.depts[0]?.id].filter(Boolean) };
-      const primaryDept = resolvedPrimary || S.depts[0]?.id;
-      if (v.role !== 'admin' && !managedDeptIds.length) {
+        ? resolveManagedDeptsFromForm(fd, f, roleVal === 'admin')
+        : { primaryDept: v.deptId || allowedDepts[0]?.id, managedDeptIds: [v.deptId || allowedDepts[0]?.id].filter(Boolean) };
+      const primaryDept = resolvedPrimary || allowedDepts[0]?.id;
+      if (roleVal !== 'admin' && !managedDeptIds.length) {
         toast('Vui lòng chọn ít nhất 1 Bộ phận / Team quản lý hoặc trực thuộc', true);
         return false;
       }
 
+      if (email) {
+        const dup = S.users.find(x => String(x.email || '').toLowerCase() === email && x.id !== linkedU?.id);
+        if (dup) {
+          toast(`Email ${email} đã được sử dụng cho tài khoản "${dup.name}"!`, true);
+          return false;
+        }
+      }
+
+      const now = nextTs();
       if (old) {
         const target = empById(old.id) || old;
         if (target.deptId !== primaryDept) {
@@ -5641,20 +5746,174 @@
           target.deptLinks = (target.deptLinks || []).filter(l => allowedKpiIds.has(l.kpiId));
           target.kpis.forEach(k => { if (k.linkTo && !allowedKpiIds.has(k.linkTo)) k.linkTo = null; });
         }
-        const now = Date.now();
-        Object.assign(target, { name: v.name.trim(), title: v.title.trim(), role: v.role, deptId: primaryDept, managedDeptIds, _updatedAt: now });
+        Object.assign(target, { name, title: String(v.title || '').trim(), role: roleVal, deptId: primaryDept, managedDeptIds, _updatedAt: now });
+        if (email) {
+          let acc = S.users.find(x => x.empId === target.id) || S.users.find(x => String(x.email || '').toLowerCase() === email);
+          if (acc) {
+            acc.email = email;
+            acc.empId = target.id;
+          } else {
+            S.users.push({
+              id: uid('u'), name, email, password: 'password123', pwdChanged: false,
+              role: roleVal, title: String(v.title || '').trim(), deptId: primaryDept,
+              managedDeptIds: [...managedDeptIds], empId: target.id, _updatedAt: now
+            });
+          }
+        }
         syncUsersFromEmp(target);
         if (UI.empFilter !== 'all' && !managedDeptIds.includes(UI.empFilter)) {
           UI.empFilter = primaryDept || 'all';
         }
         UI.selEmp = target.id;
       } else {
-        const ne = { id: uid('e'), name: v.name.trim(), title: v.title.trim(), role: v.role, deptId: primaryDept, managedDeptIds, iidLinks: [], deptLinks: [], kpis: [], _updatedAt: Date.now() };
-        S.emps.push(ne); UI.selEmp = ne.id;
+        const ne = { id: uid('e'), name, title: String(v.title || '').trim(), role: roleVal, deptId: primaryDept, managedDeptIds, iidLinks: [], deptLinks: [], kpis: [], _updatedAt: now };
+        S.emps.push(ne);
+        if (email) {
+          const acc = {
+            id: uid('u'), name, email, password: 'password123', pwdChanged: false,
+            role: roleVal, title: String(v.title || '').trim(), deptId: primaryDept,
+            managedDeptIds: [...managedDeptIds], empId: ne.id, _updatedAt: now
+          };
+          S.users.push(acc);
+          linkUserToEmp(acc);
+        }
+        UI.selEmp = ne.id;
       }
       computeRollups();
-      save(); render(); toast(old ? 'Đã cập nhật nhân sự & phân quyền Team' : 'Đã thêm nhân sự');
+      save(); render(); toast(old ? 'Đã cập nhật nhân sự & đồng bộ danh sách tổng' : 'Đã thêm nhân sự mới & đồng bộ lên danh sách tổng');
     }, f => wireManagedDeptsEvents(f));
+  }
+
+  /* ---------- Modal Quản lý Nhân sự Team dành cho Leader / Manager / Admin ---------- */
+  function teamStaffModal(deptId) {
+    const u = curUser();
+    if (!isAdm() && u.role !== 'manager' && u.role !== 'leader') {
+      toast('Chỉ Admin, Manager hoặc Leader mới có quyền quản lý nhân sự nhóm!', true);
+      return;
+    }
+    const myDepts = isAdm() ? S.depts : getVisibleDepts();
+    if (!myDepts.length) {
+      toast('Bạn chưa được phân quyền quản lý Bộ phận / Team nào!', true);
+      return;
+    }
+    const curDeptId = (deptId && myDepts.some(d => d.id === deptId)) ? deptId : myDepts[0].id;
+    const d = deptById(curDeptId);
+    if (!d) return;
+
+    const teamMembers = S.emps
+      .filter(e => empDeptIds(e).includes(curDeptId))
+      .sort((a, b) => roleLevel(b.role || 'staff') - roleLevel(a.role || 'staff') || a.name.localeCompare(b.name, 'vi'));
+
+    const allowedRoles = isAdm()
+      ? [ROLES.staff, ROLES.leader, ROLES.manager]
+      : (u.role === 'manager' ? [ROLES.staff, ROLES.leader] : [ROLES.staff]);
+
+    const switcherHtml = myDepts.length > 1
+      ? `<select id="ts-dept-switcher" class="r360-select" style="font-weight:700">${myDepts.map(x => `<option value="${esc(x.id)}" ${x.id === curDeptId ? 'selected' : ''}>🏢 ${esc(x.name)}</option>`).join('')}</select>`
+      : `<span class="tag dept" style="font-size:12.5px">🏢 ${esc(d.name)}</span>`;
+
+    const rowsHtml = teamMembers.map(e => {
+      const acc = S.users.find(x => x.empId === e.id || String(x.name || '').trim().toLowerCase() === String(e.name || '').trim().toLowerCase());
+      const canDel = isAdm() ? (acc?.id !== 'u_admin' && acc?.id !== u.id) : isSubordinateEmp(u, e);
+      const isMe = isSelfEmp(u, e);
+      return `<tr>
+        <td><div class="row">${avatar(empInitials(e), empColor(e), 30)}<div><div style="font-weight:700">${esc(e.name)} ${isMe ? '<span class="tag good" style="font-size:10px">Bạn</span>' : ''}</div><div class="small muted">${esc(acc?.email || 'Chưa gắn email')}</div></div></div></td>
+        <td><span class="role-pill ${e.role || 'staff'}">${ROLES[e.role || 'staff']?.badge || '👤 Staff'}</span></td>
+        <td class="small">${esc(e.title || '—')}</td>
+        <td class="num small"><b>${(e.kpis || []).length}</b> KPI</td>
+        <td class="num" style="white-space:nowrap">
+          ${canDel
+            ? `<button type="button" class="btn ghost xs danger-hover" data-action="team-staff-del" data-eid="${esc(e.id)}" data-did="${esc(curDeptId)}" title="Xóa nhân sự khỏi nhóm & danh sách tổng">🗑 Xóa</button>`
+            : '<span class="small muted">Quản lý nhóm</span>'}
+        </td>
+      </tr>`;
+    }).join('');
+
+    const html = `
+      <div class="field full">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;background:#f8fafc;padding:12px 14px;border-radius:10px;border:1px solid var(--line)">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            ${switcherHtml}
+            <span class="tag">${teamMembers.length} thành viên</span>
+          </div>
+          <span class="small muted">🔄 Mọi thao tác thêm / xóa Staff đều tự động đồng bộ lên <b>Danh sách nhân sự & Tài khoản tổng</b>.</span>
+        </div>
+      </div>
+
+      <div class="field full">
+        <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:10px;padding:12px 14px">
+          <b style="font-size:13px;color:#0369a1;display:block;margin-bottom:8px">＋ Thêm Staff mới vào nhóm "${esc(d.name)}"</b>
+          <div class="grid g-2" style="gap:8px">
+            <input type="text" name="name" id="ts-name" required placeholder="Họ và tên *" />
+            <input type="email" name="email" id="ts-email" required placeholder="Email công việc * (VD: an.nv@runsystem.net)" />
+            <input type="text" name="title" id="ts-title" placeholder="Chức danh (VD: Sales Executive)" />
+            <select name="role" id="ts-role">
+              ${allowedRoles.map(r => opt(r.id, `${r.badge} (${r.title})`, r.id === 'staff')).join('')}
+            </select>
+          </div>
+          <div class="row mt-s" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <span class="small muted">Mật khẩu mặc định tự tạo: <b>password123</b></span>
+            <button type="submit" class="btn sm">＋ Thêm vào nhóm & Đồng bộ</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field full">
+        <div class="table-wrap" style="max-height:320px;overflow-y:auto"><table>
+          <thead><tr><th>Thành viên & Email</th><th>Vai trò</th><th>Chức danh</th><th class="num">KPI riêng</th><th class="num">Thao tác</th></tr></thead>
+          <tbody>${rowsHtml || '<tr><td colspan="5" class="empty">Nhóm hiện chưa có nhân sự nào.</td></tr>'}</tbody>
+        </table></div>
+      </div>`;
+
+    openModal(`👥 Quản lý nhân sự nhóm – ${d.name}`, html, fd => {
+      const name = String(fd.get('name') || '').trim();
+      const email = String(fd.get('email') || '').replace(/[\s\u200B-\u200D\uFEFF]/g, '').toLowerCase();
+      const title = String(fd.get('title') || '').trim();
+      const roleReq = String(fd.get('role') || 'staff');
+      const roleVal = allowedRoles.some(r => r.id === roleReq) ? roleReq : 'staff';
+
+      if (!name || !email) {
+        toast('Vui lòng nhập đầy đủ Họ tên và Email công việc của Staff!', true);
+        return false;
+      }
+      if (!email.includes('@')) {
+        toast('Email công việc không hợp lệ!', true);
+        return false;
+      }
+      const dup = S.users.find(x => String(x.email || '').toLowerCase() === email);
+      if (dup) {
+        toast(`Email ${email} đã tồn tại trong danh sách tổng (${dup.name})!`, true);
+        return false;
+      }
+
+      const now = nextTs();
+      const acc = {
+        id: uid('u'),
+        name,
+        email,
+        password: 'password123',
+        pwdChanged: false,
+        role: roleVal,
+        title: title || (roleVal === 'staff' ? 'Nhân viên' : ROLES[roleVal]?.title || ''),
+        deptId: curDeptId,
+        managedDeptIds: [curDeptId],
+        empId: null,
+        _updatedAt: now
+      };
+      S.users.push(acc);
+      linkUserToEmp(acc);
+      computeRollups();
+      save(); render();
+      toast(`✅ Đã thêm "${name}" vào nhóm ${d.name} & đồng bộ lên danh sách tổng!`);
+      setTimeout(() => teamStaffModal(curDeptId), 20);
+      return false;
+    }, f => {
+      if (f._tsWired) return;
+      f._tsWired = true;
+      $('#ts-dept-switcher', f)?.addEventListener('change', ev => {
+        teamStaffModal(ev.target.value);
+      });
+    }, { xl: true, saveText: '＋ Thêm Staff' });
   }
 
   /* =========================================================
@@ -5958,7 +6217,7 @@
         if (u && confirm(`Đặt lại mật khẩu cho tài khoản "${u.name}" (${u.email}) về "password123"?`)) {
           u.password = 'password123';
           u.pwdChanged = false;
-          u._updatedAt = Date.now();
+          u._updatedAt = nextTs();
           save(); render();
           toast(`Đã đặt lại mật khẩu của ${u.name} về "password123"`);
         }
@@ -5970,7 +6229,8 @@
       case 'import-users-modal': importUsersModal(); break;
       case 'download-user-template': downloadUserTemplate(); break;
       case 'sync-server': {
-        S.updatedAt = Date.now();
+        S.updatedAt = nextTs();
+        setDirty(true);
         try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
         pushServer().then(r => {
           if (r.ok) toast(`✅ Đã đồng bộ ${S.users.length} tài khoản & dữ liệu KPI lên Server!`);
@@ -6054,18 +6314,52 @@
       }
       case 'sel-dept': UI.selDept = ds.eid; render(); break;
       case 'dept-links': deptLinksModal(ds.eid); break;
+      case 'team-staff-modal': teamStaffModal(ds.eid); break;
+      case 'team-staff-del': {
+        const e = empById(ds.eid);
+        if (!e) break;
+        const u = curUser();
+        const canDel = isAdm() || ((u.role === 'manager' || u.role === 'leader') && isSubordinateEmp(u, e));
+        if (!canDel) {
+          toast('Bạn chỉ được phép xóa nhân sự cấp dưới trong nhóm mình phụ trách!', true);
+          break;
+        }
+        if (!confirm(`Xác nhận xóa "${e.name}" khỏi nhóm và khỏi danh sách nhân sự & tài khoản tổng?`)) break;
+        const delTs = nextTs();
+        markDeleted('emps', e.id, delTs);
+        S.users.forEach(acc => {
+          if (acc.id !== 'u_admin' && acc.role !== 'admin' && (acc.empId === e.id || String(acc.name || '').trim().toLowerCase() === String(e.name || '').trim().toLowerCase())) {
+            markDeleted('users', acc.id, delTs);
+          }
+        });
+        S.emps = S.emps.filter(x => x.id !== e.id);
+        S.users = S.users.filter(acc => acc.id === 'u_admin' || acc.role === 'admin' || (acc.empId !== e.id && String(acc.name || '').trim().toLowerCase() !== String(e.name || '').trim().toLowerCase()));
+        Object.keys(S.reviews).forEach(k => { if (k.startsWith(`emp_${e.id}_`)) delete S.reviews[k]; });
+        if (UI.selEmp === e.id) UI.selEmp = null;
+        computeRollups();
+        save(); render();
+        toast(`Đã xóa "${e.name}" khỏi nhóm & đồng bộ danh sách tổng`);
+        teamStaffModal(ds.did);
+        break;
+      }
       case 'add-emp': empModal(); break;
       case 'edit-emp': empModal(ds.eid); break;
       case 'del-emp': {
         const e = empById(ds.eid); if (!e) break;
-        if (!confirm(`Xóa nhân sự "${e.name}" (cùng tài khoản liên kết)?`)) break;
-        const delTs = Date.now();
+        const u = curUser();
+        const canDel = isAdm() || ((u.role === 'manager' || u.role === 'leader') && isSubordinateEmp(u, e));
+        if (!canDel) {
+          toast('Bạn chỉ được phép xóa nhân sự cấp dưới trong nhóm mình phụ trách!', true);
+          break;
+        }
+        if (!confirm(`Xóa nhân sự "${e.name}" (cùng tài khoản liên kết) khỏi nhóm & danh sách tổng?`)) break;
+        const delTs = nextTs();
         markDeleted('emps', e.id, delTs);
-        S.users.forEach(u => { if (u.id !== 'u_admin' && u.role !== 'admin' && u.empId === e.id) markDeleted('users', u.id, delTs); });
+        S.users.forEach(acc => { if (acc.id !== 'u_admin' && acc.role !== 'admin' && acc.empId === e.id) markDeleted('users', acc.id, delTs); });
         S.emps = S.emps.filter(x => x !== e);
-        S.users = S.users.filter(u => u.id === 'u_admin' || u.role === 'admin' || u.empId !== e.id);
+        S.users = S.users.filter(acc => acc.id === 'u_admin' || acc.role === 'admin' || acc.empId !== e.id);
         Object.keys(S.reviews).forEach(k => { if (k.startsWith(`emp_${e.id}_`)) delete S.reviews[k]; });
-        UI.selEmp = null; save(); render(); toast('Đã xóa nhân sự & tài khoản liên kết');
+        UI.selEmp = null; computeRollups(); save(); render(); toast('Đã xóa nhân sự & đồng bộ danh sách tổng');
         break;
       }
       case 'sel-emp': UI.selEmp = ds.eid; render(); break;
@@ -6262,9 +6556,16 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') checkSessionTimeout();
   });
-  // Định kỳ lấy dữ liệu mới nhất từ Server (khi không đang chỉnh sửa) để các máy luôn thấy thay đổi của nhau
-  setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, 30000);
-  window.addEventListener('focus', () => { checkSessionTimeout(); syncFromServer(); });
+  // Định kỳ lấy dữ liệu mới nhất từ Server (2 phút/lần khi tab hiển thị để tránh quá tải Cloud)
+  setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, 120000);
+  window.addEventListener('focus', () => {
+    checkSessionTimeout();
+    const now = Date.now();
+    if (now - (SYNC.lastFocusSyncAt || 0) >= 45000) {
+      SYNC.lastFocusSyncAt = now;
+      syncFromServer();
+    }
+  });
   window.addEventListener('online', () => { if (isLoggedIn && isDirty()) pushServer(); else syncFromServer(); });
   window.addEventListener('beforeunload', ev => {
     if (isLoggedIn && (SYNC.pushing || isDirty())) {
