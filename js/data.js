@@ -50,6 +50,19 @@ const RATINGS = [
   { code: 'D', min: -Infinity, label: 'Không đạt' }
 ];
 
+const REVIEW_360_LIMITS = {
+  adminMax: 5,
+  selfMax: 5
+};
+
+const SATISFACTION_LEVELS = [
+  { score: 1, label: 'Rất không hài lòng', short: 'Rất kém', color: '#ef4444' },
+  { score: 2, label: 'Chưa hài lòng', short: 'Chưa tốt', color: '#f97316' },
+  { score: 3, label: 'Bình thường', short: 'Ổn định', color: '#f59e0b' },
+  { score: 4, label: 'Hài lòng', short: 'Tốt', color: '#0284c7' },
+  { score: 5, label: 'Rất hài lòng', short: 'Xuất sắc', color: '#10b981' }
+];
+
 const MONTHS = ['T12/26', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12'];
 const MONTH_NAMES = [
   'Tháng 12/2026 (Chạy thử)',
@@ -295,7 +308,8 @@ function buildCleanData() {
     iid,
     depts,
     emps,
-    reviews: {}
+    reviews: {},
+    reviews360: {}
   };
 }
 
@@ -577,6 +591,7 @@ function buildSampleData() {
     iid,
     depts,
     emps,
-    reviews: {}
+    reviews: {},
+    reviews360: {}
   };
 }

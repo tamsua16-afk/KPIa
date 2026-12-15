@@ -18,6 +18,7 @@
   const STORE = 'kpi2027_iid_v5';
   const ADMIN_ORIGIN_KEY = 'kpi2027_admin_origin';
   const AUTH_SESSION_KEY = 'kpi2027_auth_session_v1';
+  const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // Tự động hết hạn phiên sau 30 phút không hoạt động
   const PREVIEW_SESSION_KEY = 'kpi2027_preview_uid_v1';
   const UI_PREFS_KEY = 'kpi2027_ui_prefs_v1';
   const DIRTY_KEY = 'kpi2027_dirty_v1';
@@ -50,7 +51,8 @@
   const UI = {
     view: 'dashboard', selDept: null, selEmp: null, empFilter: 'all',
     trackLevel: 'emp', trackMode: 'actual', trackDept: null, trackEmp: 'all',
-    reviewMode: 'month', reviewM: null, reviewQ: null, reviewFilter: 'all'
+    reviewMode: 'month', reviewM: null, reviewQ: null, reviewFilter: 'all',
+    r360Q: null, r360Tab: null, r360Dept: 'all', r360Search: ''
   };
 
   function defaultMonthTarget(k) {
@@ -88,10 +90,74 @@
     return k;
   }
 
+  function normReviews360(raw) {
+    const out = {};
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const maxA = (typeof REVIEW_360_LIMITS !== 'undefined' && REVIEW_360_LIMITS.adminMax) || 5;
+    const maxS = (typeof REVIEW_360_LIMITS !== 'undefined' && REVIEW_360_LIMITS.selfMax) || 5;
+    Object.keys(src).forEach(pk => {
+      const p = src[pk];
+      if (!p || typeof p !== 'object') return;
+      const assignments = {};
+      if (p.assignments && typeof p.assignments === 'object') {
+        Object.keys(p.assignments).forEach(rid => {
+          const a = p.assignments[rid];
+          if (!a || typeof a !== 'object') return;
+          const adminSet = new Set();
+          const adminReviewers = [];
+          (Array.isArray(a.adminReviewers) ? a.adminReviewers : []).forEach(id => {
+            if (!id || id === rid || adminSet.has(id) || adminReviewers.length >= maxA) return;
+            adminSet.add(id);
+            adminReviewers.push(id);
+          });
+          const selfSet = new Set();
+          const selfReviewers = [];
+          (Array.isArray(a.selfReviewers) ? a.selfReviewers : []).forEach(id => {
+            if (!id || id === rid || adminSet.has(id) || selfSet.has(id) || selfReviewers.length >= maxS) return;
+            selfSet.add(id);
+            selfReviewers.push(id);
+          });
+          assignments[rid] = {
+            adminReviewers,
+            selfReviewers,
+            _adminUpdatedAt: +a._adminUpdatedAt || 0,
+            _selfUpdatedAt: +a._selfUpdatedAt || 0
+          };
+        });
+      }
+      const responses = {};
+      if (p.responses && typeof p.responses === 'object') {
+        Object.keys(p.responses).forEach(rk => {
+          const r = p.responses[rk];
+          if (!r || typeof r !== 'object') return;
+          const sc = clamp(Math.round(+r.score || 0), 1, 5);
+          if (!isNum(r.score) || +r.score < 1 || +r.score > 5) return;
+          responses[rk] = {
+            revieweeId: String(r.revieweeId || ''),
+            reviewerId: String(r.reviewerId || ''),
+            score: sc,
+            strengths: String(r.strengths || ''),
+            improvements: String(r.improvements || ''),
+            updatedAt: r.updatedAt || '',
+            _updatedAt: +r._updatedAt || (r.updatedAt ? Date.parse(r.updatedAt) || 0 : 0)
+          };
+        });
+      }
+      out[pk] = {
+        locked: Boolean(p.locked),
+        _lockedUpdatedAt: +p._lockedUpdatedAt || 0,
+        assignments,
+        responses
+      };
+    });
+    return out;
+  }
+
   function normalize(d) {
     const isLegacy12 = (d.version || 5) < 6;
     d.version = 6;
     d.reviews = d.reviews || {};
+    d.reviews360 = normReviews360(d.reviews360);
     d.deleted = {
       kpis: { ...(d.deleted?.kpis || {}) },
       depts: { ...(d.deleted?.depts || {}) },
@@ -256,7 +322,13 @@
     } catch (_) {}
   }
 
-  function markDeleted(bucket, id, ts = Date.now()) {
+  function nextTs() {
+    const ts = Math.max(Date.now(), (+S?.updatedAt || 0) + 1);
+    if (S) S.updatedAt = ts;
+    return ts;
+  }
+
+  function markDeleted(bucket, id, ts = nextTs()) {
     if (!id) return;
     if (!S.deleted) S.deleted = { kpis: {}, depts: {}, emps: {}, users: {} };
     if (!S.deleted[bucket]) S.deleted[bucket] = {};
@@ -450,6 +522,61 @@
       }
     });
 
+    // Merge Reviews 360 (granular: per period lock, per reviewee admin/self lists, per response)
+    const reviews360 = {};
+    const r360Keys = new Set([...Object.keys(r.reviews360 || {}), ...Object.keys(l.reviews360 || {})]);
+    r360Keys.forEach(pk => {
+      const rp = r.reviews360?.[pk] || { locked: false, _lockedUpdatedAt: 0, assignments: {}, responses: {} };
+      const lp = l.reviews360?.[pk] || { locked: false, _lockedUpdatedAt: 0, assignments: {}, responses: {} };
+      const rLockTs = +rp._lockedUpdatedAt || 0;
+      const lLockTs = +lp._lockedUpdatedAt || 0;
+      const locked = lLockTs > rLockTs ? lp.locked : (rLockTs > lLockTs ? rp.locked : (preferLocalOnTie ? lp.locked : rp.locked));
+
+      const assignments = {};
+      const aKeys = new Set([...Object.keys(rp.assignments || {}), ...Object.keys(lp.assignments || {})]);
+      aKeys.forEach(rid => {
+        const ra = rp.assignments?.[rid];
+        const la = lp.assignments?.[rid];
+        if (ra && !la) assignments[rid] = ra;
+        else if (la && !ra) assignments[rid] = la;
+        else if (ra && la) {
+          const rATs = +ra._adminUpdatedAt || 0;
+          const lATs = +la._adminUpdatedAt || 0;
+          const adminReviewers = lATs > rATs ? la.adminReviewers : (rATs > lATs ? ra.adminReviewers : (preferLocalOnTie ? la.adminReviewers : ra.adminReviewers));
+          const rSTs = +ra._selfUpdatedAt || 0;
+          const lSTs = +la._selfUpdatedAt || 0;
+          const selfReviewers = lSTs > rSTs ? la.selfReviewers : (rSTs > lSTs ? ra.selfReviewers : (preferLocalOnTie ? la.selfReviewers : ra.selfReviewers));
+          assignments[rid] = {
+            adminReviewers: [...adminReviewers],
+            selfReviewers: [...selfReviewers],
+            _adminUpdatedAt: Math.max(rATs, lATs),
+            _selfUpdatedAt: Math.max(rSTs, lSTs)
+          };
+        }
+      });
+
+      const responses = {};
+      const respKeys = new Set([...Object.keys(rp.responses || {}), ...Object.keys(lp.responses || {})]);
+      respKeys.forEach(rk => {
+        const rr = rp.responses?.[rk];
+        const lr = lp.responses?.[rk];
+        if (rr && !lr) responses[rk] = rr;
+        else if (lr && !rr) responses[rk] = lr;
+        else if (rr && lr) {
+          const rTs = +rr._updatedAt || 0;
+          const lTs = +lr._updatedAt || 0;
+          responses[rk] = lTs > rTs ? lr : (rTs > lTs ? rr : (preferLocalOnTie ? lr : rr));
+        }
+      });
+
+      reviews360[pk] = {
+        locked,
+        _lockedUpdatedAt: Math.max(rLockTs, lLockTs),
+        assignments,
+        responses
+      };
+    });
+
     const merged = normalize({
       ...r,
       version: 6,
@@ -458,6 +585,7 @@
       emps,
       users,
       reviews,
+      reviews360,
       deleted,
       currentMonth: l.currentMonth,
       selectedMonths: l.selectedMonths,
@@ -698,6 +826,7 @@
       }
     }
 
+    const pushedTs = S.updatedAt;
     const rawJson = JSON.stringify(S);
 
     if (!SYNC.phpDisabled) {
@@ -714,8 +843,9 @@
           SYNC.warned = false;
           SYNC.lastError = '';
           SYNC.replacePending = false;
-          setDirty(false);
-          cloudPush(rawJson, S.updatedAt).catch(() => {});
+          if (!SYNC.pending && S.updatedAt === pushedTs) setDirty(false);
+          else SYNC.pending = true;
+          cloudPush(rawJson, pushedTs).catch(() => {});
           if (mergedFromRemote && isLoggedIn && !isUserEditing()) {
             updateBadge();
             updateUserWidget();
@@ -730,12 +860,13 @@
     }
 
     try {
-      await cloudPush(rawJson, S.updatedAt);
+      await cloudPush(rawJson, pushedTs);
       SYNC.ok = true;
       SYNC.warned = false;
       SYNC.lastError = '';
       SYNC.replacePending = false;
-      setDirty(false);
+      if (!SYNC.pending && S.updatedAt === pushedTs) setDirty(false);
+      else SYNC.pending = true;
       if (mergedFromRemote && isLoggedIn && !isUserEditing()) {
         updateBadge();
         updateUserWidget();
@@ -854,21 +985,73 @@
       const raw = localStorage.getItem(AUTH_SESSION_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return (parsed && (parsed.uid || parsed.email)) ? parsed : null;
+      if (!parsed || (!parsed.uid && !parsed.email)) return null;
+      const last = +parsed.lastActivity || +parsed.ts || 0;
+      if (!last || (Date.now() - last) >= SESSION_TIMEOUT_MS) {
+        clearSavedAuthSession();
+        return null;
+      }
+      return parsed;
     } catch (_) {
       return null;
     }
   }
 
+  let _lastSessionTouch = 0;
   function setSavedAuthSession(u) {
     if (!u) return;
+    const now = Date.now();
+    _lastSessionTouch = now;
     try {
       localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify({
         uid: u.id,
         email: String(u.email || '').trim().toLowerCase(),
-        ts: Date.now()
+        ts: now,
+        lastActivity: now
       }));
     } catch (_) {}
+  }
+
+  function touchAuthSession(force = false) {
+    if (!isLoggedIn || isPreviewTab()) return;
+    const now = Date.now();
+    if (!force && (now - _lastSessionTouch) < 15000) return;
+    try {
+      const raw = localStorage.getItem(AUTH_SESSION_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || (!parsed.uid && !parsed.email)) return;
+      const last = +parsed.lastActivity || +parsed.ts || 0;
+      if (!last || (now - last) >= SESSION_TIMEOUT_MS) {
+        handleSessionTimeout();
+        return;
+      }
+      parsed.lastActivity = now;
+      _lastSessionTouch = now;
+      localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(parsed));
+    } catch (_) {}
+  }
+
+  function handleSessionTimeout() {
+    if (!isLoggedIn) return;
+    if (isDirty()) {
+      try { pushServer(); } catch (_) {}
+    }
+    closeModal();
+    clearSavedAuthSession();
+    isLoggedIn = false;
+    document.body.classList.add('auth-locked');
+    showLoginOverlay();
+    const msg = '⏱️ Phiên đăng nhập đã hết hạn sau 30 phút không hoạt động. Vui lòng đăng nhập lại.';
+    setLoginError(msg);
+    toast(msg, true);
+  }
+
+  function checkSessionTimeout() {
+    if (!isLoggedIn || isPreviewTab()) return;
+    if (!getSavedAuthSession()) {
+      handleSessionTimeout();
+    }
   }
 
   function clearSavedAuthSession() {
@@ -914,7 +1097,7 @@
 
   function save(syncRemote = true, { replace = false } = {}) {
     if (syncRemote) {
-      S.updatedAt = Date.now();
+      S.updatedAt = Math.max(Date.now(), (+S.updatedAt || 0) + 1);
       setDirty(true);
       if (replace) SYNC.replacePending = true;
     }
@@ -1376,9 +1559,20 @@
   }
   function updateBadge() {
     const r = checkRules(), b = $('#rules-badge');
-    if (!b) return;
-    b.textContent = r.errors ? r.errors : '✓';
-    b.classList.toggle('ok', !r.errors);
+    if (b) {
+      b.textContent = r.errors ? r.errors : '✓';
+      b.classList.toggle('ok', !r.errors);
+    }
+    const b360 = $('#r360-badge');
+    if (b360 && typeof get360TodoForReviewer === 'function') {
+      const curQ = qOf(isNum(S.currentMonth) ? +S.currentMonth : 0);
+      const myPid = curParticipantId();
+      const todos = get360TodoForReviewer(curQ, myPid);
+      const pending = todos.filter(x => !x.response).length;
+      b360.textContent = pending > 0 ? String(pending) : '';
+      b360.hidden = pending === 0;
+      b360.classList.remove('ok');
+    }
   }
 
   /* ---------- User Widget & Navigation Scoping ---------- */
@@ -1666,6 +1860,7 @@
     emps: ['③ KPI Cá nhân', 'Thiết lập KPI năm & KPI theo từng tháng cho đến từng cá nhân'],
     tracking: ['Theo dõi & Set KPI tháng', 'Thiết lập chỉ tiêu KPI theo tháng & nhập số liệu thực tế (T12/2026 – T12/2027)'],
     review: ['Review KPI (Tháng & Quý)', 'Tự đánh giá → Quản lý review → Chốt kết quả hàng tháng (T12/2026 – T12/2027) và hàng quý'],
+    review360: ['Review 360° Nội bộ', 'Đánh giá mức độ hài lòng trong tổ chức (Admin chỉ định tối đa 5 + Cá nhân tự chọn tối đa 5)'],
     cascade: ['Cây liên kết KPI', 'Kiểm tra liên kết đa chiều: Cascade mục tiêu & Roll-up thực tế'],
     rules: ['Kiểm tra nguyên tắc', 'Rà soát tỷ trọng, số lượng KPI và liên kết theo quy định'],
     users: ['Phân quyền & Người dùng', 'Quản lý tài khoản, mật khẩu & phân cấp quản lý']
@@ -2266,7 +2461,7 @@
   function trackTarget() {
     const u = curUser();
     if (u.role === 'staff') {
-      const e = empById(u.empId);
+      const e = getCurEmp();
       return e ? { scope: 'emp', eid: e.id, kpis: e.kpis, items: empItems(e), name: `Cá nhân: ${e.name}`, emp: e } : null;
     }
     if (u.role === 'manager' || u.role === 'leader') {
@@ -2578,7 +2773,7 @@
           k.target = k.aggregation === 'sum' ? Math.round(v * 12 * 100) / 100 : v;
         }
       }
-      k._updatedAt = Date.now();
+      k._updatedAt = nextTs();
       computeRollups();
       save();
       refreshTrackRowUI(inp, k);
@@ -2589,7 +2784,7 @@
     if (inp.classList.contains('annual-target-input')) {
       if (v === null || v <= 0) { inp.classList.add('invalid'); toast('Mục tiêu năm phải lớn hơn 0', true); return; }
       k.target = v;
-      k._updatedAt = Date.now();
+      k._updatedAt = nextTs();
       computeRollups();
       save();
       refreshTrackRowUI(inp, k);
@@ -2598,7 +2793,7 @@
     }
 
     k.monthly[+m] = v;
-    k._updatedAt = Date.now();
+    k._updatedAt = nextTs();
     inp.classList.toggle('filled', v !== null);
 
     computeRollups();
@@ -2764,10 +2959,748 @@
         plan: v.plan ?? r.plan,
         adjust: v.adjust ?? r.adjust,
         updatedAt: new Date().toISOString(),
-        _updatedAt: Date.now()
+        _updatedAt: nextTs()
       };
       save(); render(); toast('Đã lưu đánh giá ' + periodTitle);
     });
+  }
+
+  /* =========================================================
+     REVIEW 360° NỘI BỘ (ĐÁNH GIÁ MỨC ĐỘ HÀI LÒNG)
+     - Admin chỉ định tối đa 5 người đánh giá cho mỗi cá nhân
+     - Cá nhân tự chọn thêm tối đa 5 người ngoài DS Admin đã chọn
+     - Biểu mẫu: 1 điểm hài lòng tổng thể (1–5) + Điểm mạnh & Cần cải thiện
+     - Ẩn danh với người được đánh giá; Admin xem đầy đủ chi tiết & tiến độ
+     - Theo kỳ hệ thống (T12/2026 & Q1–Q4/2027), Admin có thể mở/khóa kỳ
+     ========================================================= */
+  const R360_ADMIN_MAX = (typeof REVIEW_360_LIMITS !== 'undefined' && REVIEW_360_LIMITS.adminMax) || 5;
+  const R360_SELF_MAX = (typeof REVIEW_360_LIMITS !== 'undefined' && REVIEW_360_LIMITS.selfMax) || 5;
+
+  function r360PeriodKey(q) {
+    return 'q' + clamp(+q || 0, 0, QUARTERS.length - 1);
+  }
+  function r360PeriodTitle(q) {
+    const n = clamp(+q || 0, 0, QUARTERS.length - 1);
+    return n === 0 ? 'Tháng 12/2026 (Chạy thử)' : `Quý ${n}/2027`;
+  }
+  function get360Period(q, create = false) {
+    S.reviews360 = S.reviews360 || {};
+    const pk = r360PeriodKey(q);
+    if (!S.reviews360[pk]) {
+      if (!create) return { locked: false, _lockedUpdatedAt: 0, assignments: {}, responses: {} };
+      S.reviews360[pk] = { locked: false, _lockedUpdatedAt: 0, assignments: {}, responses: {} };
+    }
+    return S.reviews360[pk];
+  }
+  function get360Participants() {
+    const list = [];
+    const seen = new Set();
+    S.emps.forEach(e => {
+      seen.add(e.id);
+      const d = deptById(e.deptId);
+      list.push({
+        id: e.id,
+        name: e.name,
+        title: e.title || (ROLES[e.role]?.title || ''),
+        deptId: e.deptId || '',
+        deptName: d ? d.name : 'Chưa gán bộ phận',
+        role: e.role || 'staff',
+        color: empColor(e),
+        initials: empInitials(e),
+        isAdminAccount: false
+      });
+    });
+    S.users.forEach(u => {
+      const pid = u.empId || u.id;
+      if (!pid || seen.has(pid)) return;
+      seen.add(pid);
+      const d = deptById(u.deptId);
+      list.push({
+        id: pid,
+        name: u.name,
+        title: u.title || (ROLES[u.role]?.title || ''),
+        deptId: u.deptId || '',
+        deptName: d ? d.name : (u.role === 'admin' ? 'Ban Giám đốc Khối' : 'Chưa gán bộ phận'),
+        role: u.role || 'staff',
+        color: u.role === 'admin' ? '#0f172a' : (d?.color || '#0068b7'),
+        initials: userInitials(u),
+        isAdminAccount: u.role === 'admin'
+      });
+    });
+    return list;
+  }
+  function participantById(pid) {
+    return get360Participants().find(p => p.id === pid) || null;
+  }
+  function curParticipantId() {
+    const u = curUser();
+    return u.empId || u.id;
+  }
+  function get360Assignment(q, revieweeId) {
+    const P = get360Period(q, false);
+    const raw = P.assignments?.[revieweeId];
+    const validIds = new Set(get360Participants().map(p => p.id));
+    const adminSet = new Set();
+    const adminReviewers = [];
+    (raw?.adminReviewers || []).forEach(id => {
+      if (!id || id === revieweeId || !validIds.has(id) || adminSet.has(id) || adminReviewers.length >= R360_ADMIN_MAX) return;
+      adminSet.add(id);
+      adminReviewers.push(id);
+    });
+    const selfSet = new Set();
+    const selfReviewers = [];
+    (raw?.selfReviewers || []).forEach(id => {
+      if (!id || id === revieweeId || !validIds.has(id) || adminSet.has(id) || selfSet.has(id) || selfReviewers.length >= R360_SELF_MAX) return;
+      selfSet.add(id);
+      selfReviewers.push(id);
+    });
+    return {
+      adminReviewers,
+      selfReviewers,
+      allReviewers: [...adminReviewers, ...selfReviewers],
+      adminSet,
+      selfSet
+    };
+  }
+  function r360RespKey(revieweeId, reviewerId) {
+    return `${revieweeId}__${reviewerId}`;
+  }
+  function get360Response(q, revieweeId, reviewerId) {
+    const P = get360Period(q, false);
+    return P.responses?.[r360RespKey(revieweeId, reviewerId)] || null;
+  }
+  function satInfo(score) {
+    if (!isNum(score) || +score <= 0) return { score: 0, label: 'Chưa có đánh giá', short: '—', color: '#94a3b8' };
+    const idx = clamp(Math.round(+score) - 1, 0, 4);
+    const levels = (typeof SATISFACTION_LEVELS !== 'undefined' && SATISFACTION_LEVELS.length === 5)
+      ? SATISFACTION_LEVELS
+      : [
+          { score: 1, label: 'Rất không hài lòng', short: 'Rất kém', color: '#ef4444' },
+          { score: 2, label: 'Chưa hài lòng', short: 'Chưa tốt', color: '#f97316' },
+          { score: 3, label: 'Bình thường', short: 'Ổn định', color: '#f59e0b' },
+          { score: 4, label: 'Hài lòng', short: 'Tốt', color: '#0284c7' },
+          { score: 5, label: 'Rất hài lòng', short: 'Xuất sắc', color: '#10b981' }
+        ];
+    return levels[idx];
+  }
+  function renderStars(score, size = 14) {
+    const val = isNum(score) ? clamp(+score, 0, 5) : 0;
+    const full = Math.round(val);
+    let html = `<span class="r360-stars" style="font-size:${size}px" aria-label="${fmt(val, 2)} trên 5 sao">`;
+    for (let i = 1; i <= 5; i++) {
+      html += `<span class="r360-star ${i <= full ? 'on' : ''}">★</span>`;
+    }
+    return html + '</span>';
+  }
+  function get360StatsForReviewee(q, revieweeId) {
+    const asg = get360Assignment(q, revieweeId);
+    const responses = [];
+    const dist = [0, 0, 0, 0, 0];
+    asg.allReviewers.forEach(revId => {
+      const resp = get360Response(q, revieweeId, revId);
+      if (resp && isNum(resp.score)) {
+        const sc = clamp(Math.round(+resp.score), 1, 5);
+        dist[sc - 1]++;
+        responses.push({
+          ...resp,
+          score: sc,
+          source: asg.adminSet.has(revId) ? 'admin' : 'self'
+        });
+      }
+    });
+    const completedCount = responses.length;
+    const totalAssigned = asg.allReviewers.length;
+    const avgScore = completedCount ? (sum(responses.map(r => r.score)) / completedCount) : null;
+    return {
+      assignment: asg,
+      totalAssigned,
+      completedCount,
+      pendingCount: Math.max(0, totalAssigned - completedCount),
+      avgScore,
+      dist,
+      responses
+    };
+  }
+  function get360TodoForReviewer(q, reviewerId) {
+    if (!reviewerId) return [];
+    const participants = get360Participants();
+    const list = [];
+    participants.forEach(p => {
+      if (p.id === reviewerId) return;
+      const asg = get360Assignment(q, p.id);
+      let source = null;
+      if (asg.adminSet.has(reviewerId)) source = 'admin';
+      else if (asg.selfSet.has(reviewerId)) source = 'self';
+      if (!source) return;
+      const response = get360Response(q, p.id, reviewerId);
+      list.push({ reviewee: p, source, response });
+    });
+    // Sort pending first, then by name
+    list.sort((a, b) => (a.response ? 1 : 0) - (b.response ? 1 : 0) || a.reviewee.name.localeCompare(b.reviewee.name, 'vi'));
+    return list;
+  }
+  function anonHashSortKey(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function viewReview360() {
+    const curM = isNum(S.currentMonth) ? +S.currentMonth : 0;
+    if (UI.r360Q === null || UI.r360Q === undefined) UI.r360Q = qOf(curM);
+    const q = clamp(+UI.r360Q || 0, 0, QUARTERS.length - 1);
+    const P = get360Period(q, false);
+    const periodTitle = r360PeriodTitle(q);
+    const isLocked = Boolean(P.locked);
+    const myPid = curParticipantId();
+    const myParticipant = participantById(myPid);
+    const todos = get360TodoForReviewer(q, myPid);
+    const pendingTodo = todos.filter(x => !x.response).length;
+
+    if (!UI.r360Tab || (UI.r360Tab === 'admin' && !isAdm())) {
+      UI.r360Tab = isAdm() ? 'admin' : (pendingTodo > 0 ? 'todo' : 'mine');
+    }
+    const tab = UI.r360Tab;
+
+    const periodTabs = QUARTERS.map(x =>
+      `<button class="${x.q === q ? 'active' : ''}" data-action="r360-q" data-val="${x.q}">${x.q === 0 ? '🚀 T12/2026 (Chạy thử)' : 'Quý ' + x.q}</button>`
+    ).join('');
+
+    const subTabs = `
+      <button class="${tab === 'todo' ? 'active' : ''}" data-action="r360-tab" data-val="todo">📝 Cần tôi đánh giá ${pendingTodo > 0 ? `<span class="r360-pill-count">${pendingTodo}</span>` : `<span class="muted small">(${todos.length})</span>`}</button>
+      <button class="${tab === 'mine' ? 'active' : ''}" data-action="r360-tab" data-val="mine">🎯 Kết quả 360° của tôi</button>
+      ${isAdm() ? `<button class="${tab === 'admin' ? 'active' : ''}" data-action="r360-tab" data-val="admin">👑 Quản trị & Tổng hợp 360°</button>` : ''}
+    `;
+
+    const lockControls = isAdm() ? `
+      ${q > 0 ? `<button class="btn ghost sm" data-action="r360-copy-prev" data-q="${q}" title="Sao chép danh sách người đánh giá từ kỳ trước sang kỳ này">📋 Sao chép DS kỳ trước</button>` : ''}
+      <button class="btn ${isLocked ? '' : 'ghost'} sm" data-action="r360-toggle-lock" data-q="${q}">
+        ${isLocked ? '🔓 Mở lại kỳ đánh giá' : '🔒 Khóa kỳ đánh giá'}
+      </button>
+    ` : '';
+
+    let bodyHtml = '';
+
+    /* ----- TAB 1: CẦN TÔI ĐÁNH GIÁ ----- */
+    if (tab === 'todo') {
+      const doneTodo = todos.length - pendingTodo;
+      const todoRows = todos.map(item => {
+        const p = item.reviewee;
+        const r = item.response;
+        const si = r ? satInfo(r.score) : null;
+        const srcTag = item.source === 'admin'
+          ? '<span class="tag iid">👑 Admin chỉ định</span>'
+          : '<span class="tag dept">🙋 Đồng nghiệp tự chọn</span>';
+        const statusHtml = r
+          ? `<div class="row" style="gap:6px">${renderStars(r.score, 13)}<b style="color:${si.color}">${r.score}/5</b><span class="tag good">Đã gửi</span></div>`
+          : `<span class="tag warn">Chưa đánh giá</span>`;
+        const btnLabel = isLocked
+          ? (r ? '👁 Xem lại' : '🔒 Đã khóa')
+          : (r ? '✎ Sửa đánh giá' : '★ Đánh giá ngay');
+        const btnDisabled = isLocked && !r ? 'disabled' : '';
+        return `<tr>
+          <td><div class="row">${avatar(p.initials, p.color, 34)}<div><div class="kpi-name">${esc(p.name)}</div><div class="kpi-meta">${esc(p.title)} · ${esc(p.deptName)}</div></div></div></td>
+          <td>${srcTag}</td>
+          <td>${statusHtml}</td>
+          <td class="small muted">${r?.updatedAt ? esc(new Date(r.updatedAt).toLocaleDateString('vi-VN')) : '—'}</td>
+          <td class="num"><button class="btn ${r ? 'ghost' : ''} sm" data-action="r360-rate" data-q="${q}" data-rid="${esc(p.id)}" ${btnDisabled}>${btnLabel}</button></td>
+        </tr>`;
+      }).join('');
+
+      bodyHtml = `
+      <section class="card mt">
+        <div class="card-head">
+          <h2>Danh sách đồng nghiệp cần bạn đánh giá · ${periodTitle}</h2>
+          <span class="tag ${pendingTodo > 0 ? 'warn' : 'good'}">${doneTodo}/${todos.length} đã hoàn thành</span>
+        </div>
+        <div class="r360-notice">
+          🛡️ <b>Cam kết bảo mật & ẩn danh:</b> Mọi điểm số và nhận xét của bạn sẽ được <b>ẩn danh hoàn toàn</b> đối với người được đánh giá (họ chỉ xem được điểm hài lòng trung bình và nhận xét ẩn danh).
+        </div>
+        <div class="table-wrap mt-s"><table>
+          <thead><tr><th>Người được đánh giá</th><th>Nguồn chỉ định</th><th>Trạng thái</th><th>Cập nhật</th><th class="num">Thao tác</th></tr></thead>
+          <tbody>${todoRows || '<tr><td colspan="5" class="empty">Hiện chưa có ai được chỉ định cho bạn đánh giá trong kỳ này.</td></tr>'}</tbody>
+        </table></div>
+      </section>`;
+    }
+
+    /* ----- TAB 2: KẾT QUẢ 360° CỦA TÔI ----- */
+    else if (tab === 'mine') {
+      const stats = get360StatsForReviewee(q, myPid);
+      const asg = stats.assignment;
+      const si = satInfo(stats.avgScore);
+
+      const renderChips = (ids, emptyTxt) => {
+        if (!ids.length) return `<div class="small muted" style="padding:6px 0">${emptyTxt}</div>`;
+        return `<div class="r360-chip-list">${ids.map(id => {
+          const p = participantById(id);
+          if (!p) return '';
+          return `<span class="r360-person-chip">${avatar(p.initials, p.color, 22)}<span>${esc(p.name)}</span></span>`;
+        }).join('')}</div>`;
+      };
+
+      const distRows = [5, 4, 3, 2, 1].map(star => {
+        const cnt = stats.dist[star - 1] || 0;
+        const pct = stats.completedCount ? Math.round((cnt / stats.completedCount) * 100) : 0;
+        const lv = satInfo(star);
+        return `<div class="r360-dist-row">
+          <span class="r360-dist-lbl">${star} ★</span>
+          <div class="r360-dist-bar"><div class="r360-dist-fill" style="width:${pct}%;background:${lv.color}"></div></div>
+          <span class="r360-dist-cnt">${cnt} <span class="muted">(${pct}%)</span></span>
+        </div>`;
+      }).join('');
+
+      // Sort anonymous feedback by deterministic hash so order does not reveal reviewer identity
+      const anonFeedback = [...stats.responses]
+        .filter(r => (r.strengths && r.strengths.trim()) || (r.improvements && r.improvements.trim()))
+        .sort((a, b) => anonHashSortKey(`${q}_${myPid}_${a.reviewerId}`) - anonHashSortKey(`${q}_${myPid}_${b.reviewerId}`));
+
+      const feedbackHtml = anonFeedback.length
+        ? anonFeedback.map((r, i) => `
+          <div class="r360-fb-card">
+            <div class="r360-fb-head">
+              <span class="tag">💬 Phản hồi ẩn danh #${i + 1}</span>
+            </div>
+            ${r.strengths && r.strengths.trim() ? `<div class="r360-fb-block good"><b>✨ Điểm mạnh</b><p>${esc(r.strengths).replace(/\n/g, '<br>')}</p></div>` : ''}
+            ${r.improvements && r.improvements.trim() ? `<div class="r360-fb-block warn"><b>🚀 Điểm cần cải thiện</b><p>${esc(r.improvements).replace(/\n/g, '<br>')}</p></div>` : ''}
+          </div>`).join('')
+        : `<div class="empty" style="padding:28px 12px">${stats.completedCount ? 'Các lượt đánh giá chưa có nhận xét chi tiết.' : 'Chưa có phản hồi 360° nào trong kỳ này.'}</div>`;
+
+      bodyHtml = `
+      <section class="card mt">
+        <div class="card-head">
+          <h2>Thiết lập người đánh giá bạn · ${periodTitle}</h2>
+          <span class="tag">${asg.allReviewers.length}/${R360_ADMIN_MAX + R360_SELF_MAX} người đánh giá</span>
+          ${isAdm() ? `<button class="btn ghost sm" data-action="r360-assign-admin" data-q="${q}" data-rid="${esc(myPid)}">👑 Admin set (${asg.adminReviewers.length}/${R360_ADMIN_MAX})</button>` : ''}
+          <button class="btn sm" data-action="r360-assign-self" data-q="${q}" data-rid="${esc(myPid)}" ${isLocked && !isAdm() ? 'disabled title="Kỳ đánh giá đã bị khóa bởi Admin"' : ''}>
+            🙋 Tự chọn người đánh giá (${asg.selfReviewers.length}/${R360_SELF_MAX})
+          </button>
+        </div>
+        <div class="grid g-2 mt-s">
+          <div class="r360-slot-box">
+            <div class="r360-slot-head">
+              <b>👑 Admin chỉ định</b>
+              <span class="tag iid">${asg.adminReviewers.length} / ${R360_ADMIN_MAX}</span>
+            </div>
+            ${renderChips(asg.adminReviewers, 'Admin chưa chỉ định người đánh giá nào trong kỳ này.')}
+          </div>
+          <div class="r360-slot-box">
+            <div class="r360-slot-head">
+              <b>🙋 Bạn tự chọn thêm (ngoài danh sách Admin)</b>
+              <span class="tag dept">${asg.selfReviewers.length} / ${R360_SELF_MAX}</span>
+            </div>
+            ${renderChips(asg.selfReviewers, 'Bạn chưa tự chọn thêm người đánh giá nào. Bấm "Tự chọn người đánh giá" để chọn tối đa 5 đồng nghiệp.')}
+          </div>
+        </div>
+      </section>
+
+      <section class="card mt">
+        <div class="card-head">
+          <h2>Kết quả mức độ hài lòng 360° của bạn ${myParticipant ? `· ${esc(myParticipant.name)}` : ''}</h2>
+          <span class="tag ${stats.completedCount ? 'good' : ''}">${stats.completedCount}/${stats.totalAssigned} lượt đã đánh giá</span>
+        </div>
+        <div class="r360-notice">
+          🛡️ <b>Chế độ ẩn danh:</b> Hệ thống chỉ hiển thị điểm hài lòng trung bình, biểu đồ phân bổ và các nhận xét ẩn danh. Danh tính người đánh giá được bảo mật tuyệt đối.
+        </div>
+        <div class="grid g-2 mt-s" style="align-items:center">
+          <div class="r360-score-hero">
+            <div class="r360-score-num" style="color:${si.color}">${stats.avgScore !== null ? fmt(stats.avgScore, 2) : '–'}<span class="r360-score-max"> / 5.0</span></div>
+            <div class="mt-xs">${renderStars(stats.avgScore || 0, 22)}</div>
+            <div class="r360-score-label" style="color:${si.color}">${esc(si.label)}</div>
+            <div class="small muted mt-xs">Dựa trên <b>${stats.completedCount}</b> / ${stats.totalAssigned} người đánh giá đã hoàn thành</div>
+          </div>
+          <div class="r360-dist-wrap">
+            <div class="small muted" style="font-weight:700;margin-bottom:8px">Phân bổ mức độ hài lòng</div>
+            ${distRows}
+          </div>
+        </div>
+        <div class="mt">
+          <h3 style="font-size:14px;margin:0 0 10px">💬 Nhận xét ẩn danh (${anonFeedback.length})</h3>
+          <div class="r360-fb-grid">${feedbackHtml}</div>
+        </div>
+      </section>`;
+    }
+
+    /* ----- TAB 3: ADMIN QUẢN TRỊ & TỔNG HỢP ----- */
+    else if (tab === 'admin' && isAdm()) {
+      const participants = get360Participants();
+      let orgTotalAssigned = 0, orgTotalDone = 0, orgScoreSum = 0, orgScoreCnt = 0, configuredCnt = 0, highSatCnt = 0, lowSatCnt = 0;
+
+      const enriched = participants.map(p => {
+        const st = get360StatsForReviewee(q, p.id);
+        orgTotalAssigned += st.totalAssigned;
+        orgTotalDone += st.completedCount;
+        if (st.totalAssigned > 0) configuredCnt++;
+        if (st.avgScore !== null) {
+          orgScoreSum += st.avgScore * st.completedCount;
+          orgScoreCnt += st.completedCount;
+          if (st.avgScore >= 4) highSatCnt++;
+          else if (st.avgScore < 3.5) lowSatCnt++;
+        }
+        return { p, st };
+      });
+
+      const orgAvg = orgScoreCnt ? (orgScoreSum / orgScoreCnt) : null;
+      const orgSi = satInfo(orgAvg);
+      const completionPct = orgTotalAssigned ? Math.round((orgTotalDone / orgTotalAssigned) * 100) : 0;
+
+      const deptFilter = UI.r360Dept || 'all';
+      const searchKw = String(UI.r360Search || '').trim().toLowerCase();
+      const filtered = enriched.filter(({ p }) => {
+        if (deptFilter !== 'all' && p.deptId !== deptFilter) return false;
+        if (searchKw && !`${p.name} ${p.title} ${p.deptName}`.toLowerCase().includes(searchKw)) return false;
+        return true;
+      });
+
+      const deptOpts = `<option value="all" ${deptFilter === 'all' ? 'selected' : ''}>Tất cả bộ phận (${participants.length})</option>` +
+        S.depts.map(d => `<option value="${esc(d.id)}" ${deptFilter === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
+
+      const rows = filtered.map(({ p, st }) => {
+        const asg = st.assignment;
+        const si = satInfo(st.avgScore);
+        const pct = st.totalAssigned ? Math.round((st.completedCount / st.totalAssigned) * 100) : 0;
+        const miniNames = ids => {
+          if (!ids.length) return '<span class="small muted">Chưa chọn</span>';
+          const names = ids.map(id => participantById(id)?.name).filter(Boolean);
+          const preview = names.slice(0, 2).join(', ') + (names.length > 2 ? ` +${names.length - 2}` : '');
+          return `<div class="small muted" title="${esc(names.join(', '))}" style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(preview)}</div>`;
+        };
+        return `<tr>
+          <td><div class="row">${avatar(p.initials, p.color, 34)}<div><div class="kpi-name">${esc(p.name)}</div><div class="kpi-meta">${esc(p.title)} · ${esc(p.deptName)}</div></div></div></td>
+          <td>
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <span class="tag ${asg.adminReviewers.length ? 'iid' : ''}">${asg.adminReviewers.length}/${R360_ADMIN_MAX}</span>
+              <button class="btn ghost xs" data-action="r360-assign-admin" data-q="${q}" data-rid="${esc(p.id)}">⚙ Set</button>
+            </div>
+            ${miniNames(asg.adminReviewers)}
+          </td>
+          <td>
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <span class="tag ${asg.selfReviewers.length ? 'dept' : ''}">${asg.selfReviewers.length}/${R360_SELF_MAX}</span>
+              <button class="btn ghost xs" data-action="r360-assign-self" data-q="${q}" data-rid="${esc(p.id)}" title="Admin có thể xem/hỗ trợ chỉnh danh sách tự chọn">✎ Sửa</button>
+            </div>
+            ${miniNames(asg.selfReviewers)}
+          </td>
+          <td>
+            <div class="small"><b>${st.completedCount}/${st.totalAssigned}</b> <span class="muted">(${pct}%)</span></div>
+            <div class="r360-mini-bar"><div style="width:${pct}%;background:${pct === 100 && st.totalAssigned ? 'var(--green)' : 'var(--primary)'}"></div></div>
+          </td>
+          <td class="num">
+            ${st.avgScore !== null
+              ? `<div style="font-weight:800;color:${si.color}">${fmt(st.avgScore, 2)} ★</div><div class="small muted">${esc(si.short)}</div>`
+              : '<span class="muted">–</span>'}
+          </td>
+          <td class="num">
+            <button class="btn ghost sm" data-action="r360-detail" data-q="${q}" data-rid="${esc(p.id)}">👁 Chi tiết</button>
+          </td>
+        </tr>`;
+      }).join('');
+
+      bodyHtml = `
+      <div class="grid g-4 mt">
+        <div class="stat">
+          <div class="stat-label">Điểm hài lòng TB tổ chức</div>
+          <div class="stat-val" style="color:${orgSi.color}">${orgAvg !== null ? fmt(orgAvg, 2) + ' / 5' : '–'}</div>
+          <div class="stat-sub">${orgAvg !== null ? renderStars(orgAvg, 13) + ' ' + esc(orgSi.label) : 'Chưa có lượt đánh giá'}</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Tiến độ hoàn thành</div>
+          <div class="stat-val">${completionPct}%</div>
+          <div class="stat-sub"><b>${orgTotalDone}</b> / ${orgTotalAssigned} lượt đã nộp</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Đã thiết lập người đánh giá</div>
+          <div class="stat-val">${configuredCnt} / ${participants.length}</div>
+          <div class="stat-sub">Nhân sự có ít nhất 1 người đánh giá</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Mức độ hài lòng (≥ 4★ / &lt; 3.5★)</div>
+          <div class="stat-val"><span style="color:var(--green)">${highSatCnt}</span> <span class="muted" style="font-size:16px">/</span> <span style="color:var(--red)">${lowSatCnt}</span></div>
+          <div class="stat-sub">Cá nhân đạt cao vs cần lưu ý</div>
+        </div>
+      </div>
+
+      <section class="card mt">
+        <div class="card-head" style="flex-wrap:wrap;gap:8px">
+          <h2>Quản trị thiết lập & Kết quả 360° · ${periodTitle}</h2>
+          <span class="spacer"></span>
+          <select id="r360-dept-filter" class="r360-select">${deptOpts}</select>
+          <input type="search" id="r360-search-input" class="r360-search" value="${esc(UI.r360Search || '')}" placeholder="🔍 Tìm nhân sự..." />
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Nhân sự</th><th>Admin chỉ định (≤5)</th><th>Tự chọn thêm (≤5)</th><th>Tiến độ</th><th class="num">Hài lòng TB</th><th class="num">Chi tiết</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="6" class="empty">Không tìm thấy nhân sự phù hợp.</td></tr>'}</tbody>
+        </table></div>
+      </section>`;
+    }
+
+    return `
+    <div class="row" style="flex-wrap:wrap;gap:8px">
+      <div class="tabs" style="flex-wrap:wrap">${periodTabs}</div>
+      <span class="spacer"></span>
+      <span class="tag ${isLocked ? 'bad' : 'good'}">${isLocked ? '🔒 Kỳ đã khóa' : '🟢 Đang mở đánh giá'}</span>
+      ${lockControls}
+    </div>
+    <div class="row mt-s" style="flex-wrap:wrap;gap:8px">
+      <div class="tabs">${subTabs}</div>
+    </div>
+    ${bodyHtml}`;
+  }
+
+  /* ---------- Modal Thiết lập người đánh giá 360° (Admin <= 5 | Tự chọn <= 5) ---------- */
+  function r360AssignModal(q, revieweeId, mode) {
+    const isAdminMode = mode === 'admin';
+    if (isAdminMode && !isAdm()) {
+      toast('Chỉ Admin mới có quyền thiết lập danh sách Admin chỉ định!', true);
+      return;
+    }
+    const P = get360Period(q, false);
+    if (!isAdminMode && P.locked && !isAdm()) {
+      toast('Kỳ đánh giá này đã bị khóa, không thể thay đổi danh sách người đánh giá.', true);
+      return;
+    }
+    const myPid = curParticipantId();
+    if (!isAdminMode && !isAdm() && revieweeId !== myPid) {
+      toast('Bạn chỉ có thể tự chọn người đánh giá cho chính mình!', true);
+      return;
+    }
+    const reviewee = participantById(revieweeId);
+    if (!reviewee) return;
+
+    const maxLimit = isAdminMode ? R360_ADMIN_MAX : R360_SELF_MAX;
+    const asg = get360Assignment(q, revieweeId);
+    const currentList = isAdminMode ? asg.adminReviewers : asg.selfReviewers;
+    const currentSet = new Set(currentList);
+    const candidates = get360Participants().filter(p => p.id !== revieweeId);
+
+    const deptOpts = `<option value="all">Tất cả bộ phận</option>` +
+      S.depts.map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+
+    const itemsHtml = candidates.map(p => {
+      const lockedByAdmin = !isAdminMode && asg.adminSet.has(p.id);
+      const inSelfAlready = isAdminMode && asg.selfSet.has(p.id);
+      const checked = lockedByAdmin ? false : currentSet.has(p.id);
+      const searchStr = `${p.name} ${p.title} ${p.deptName}`.toLowerCase();
+      return `<label class="r360-pick-item ${checked ? 'checked' : ''} ${lockedByAdmin ? 'locked' : ''}" data-dept="${esc(p.deptId)}" data-search="${esc(searchStr)}">
+        <input type="checkbox" name="reviewers" value="${esc(p.id)}" ${checked ? 'checked' : ''} ${lockedByAdmin ? 'disabled' : ''} />
+        ${avatar(p.initials, p.color, 30)}
+        <div class="r360-pick-meta">
+          <div class="r360-pick-name">${esc(p.name)}</div>
+          <div class="r360-pick-sub">${esc(p.title)} · ${esc(p.deptName)}</div>
+        </div>
+        ${lockedByAdmin ? '<span class="tag iid" style="font-size:10.5px">👑 Admin đã chọn</span>' : ''}
+        ${inSelfAlready ? '<span class="tag dept" style="font-size:10.5px" title="Nếu Admin chọn, người này sẽ chuyển sang DS Admin chỉ định và trả lại 1 slot tự chọn cho nhân sự">🙋 Đang tự chọn</span>' : ''}
+      </label>`;
+    }).join('');
+
+    const title = isAdminMode
+      ? `👑 Admin chỉ định người đánh giá 360° · ${reviewee.name}`
+      : `🙋 Tự chọn người đánh giá 360° · ${reviewee.name}`;
+
+    const intro = isAdminMode
+      ? `Chọn tối đa <b>${maxLimit}</b> người đánh giá cho <b>${esc(reviewee.name)}</b> trong kỳ <b>${r360PeriodTitle(q)}</b>. Nếu chọn người đã nằm trong danh sách tự chọn của cá nhân, hệ thống sẽ tự động chuyển sang danh sách Admin chỉ định.`
+      : `Chọn tối đa <b>${maxLimit}</b> đồng nghiệp mà bạn muốn nhận đánh giá trong kỳ <b>${r360PeriodTitle(q)}</b> (ngoài danh sách ${asg.adminReviewers.length} người Admin đã chỉ định).`;
+
+    const html = `
+      <div class="field full">
+        <div class="r360-notice">${intro}</div>
+      </div>
+      <div class="field full">
+        <div class="r360-pick-toolbar">
+          <input type="search" id="r360-pick-search" placeholder="🔍 Tìm theo tên, chức danh, bộ phận..." />
+          <select id="r360-pick-dept">${deptOpts}</select>
+          <span class="tag good" id="r360-pick-counter">Đã chọn ${currentList.length} / ${maxLimit}</span>
+        </div>
+        <div class="r360-pick-list" id="r360-pick-list">${itemsHtml || '<div class="empty">Chưa có nhân sự nào khác trong hệ thống.</div>'}</div>
+      </div>`;
+
+    const updatePickerState = f => {
+      const cbs = $$('.r360-pick-item:not(.locked) input[name="reviewers"]', f);
+      const checkedCbs = cbs.filter(c => c.checked);
+      const cnt = checkedCbs.length;
+      const counter = $('#r360-pick-counter', f);
+      if (counter) {
+        counter.textContent = `Đã chọn ${cnt} / ${maxLimit}`;
+        counter.className = `tag ${cnt >= maxLimit ? 'warn' : (cnt > 0 ? 'good' : '')}`;
+      }
+      cbs.forEach(c => {
+        const lbl = c.closest('.r360-pick-item');
+        if (lbl) lbl.classList.toggle('checked', c.checked);
+        c.disabled = !c.checked && cnt >= maxLimit;
+      });
+      const kw = String($('#r360-pick-search', f)?.value || '').trim().toLowerCase();
+      const dep = $('#r360-pick-dept', f)?.value || 'all';
+      $$('.r360-pick-item', f).forEach(lbl => {
+        const okDept = dep === 'all' || lbl.dataset.dept === dep;
+        const okKw = !kw || (lbl.dataset.search || '').includes(kw);
+        lbl.style.display = (okDept && okKw) ? '' : 'none';
+      });
+    };
+
+    openModal(title, html, (fd, f) => {
+      const picked = $$('input[name="reviewers"]:checked', f).map(c => c.value).filter(id => id && id !== revieweeId);
+      if (picked.length > maxLimit) {
+        toast(`Chỉ được chọn tối đa ${maxLimit} người đánh giá!`, true);
+        return false;
+      }
+      const period = get360Period(q, true);
+      const curAsg = period.assignments[revieweeId] || { adminReviewers: [], selfReviewers: [], _adminUpdatedAt: 0, _selfUpdatedAt: 0 };
+      const now = nextTs();
+      if (isAdminMode) {
+        curAsg.adminReviewers = [...new Set(picked)].slice(0, R360_ADMIN_MAX);
+        curAsg._adminUpdatedAt = now;
+        const adminSet = new Set(curAsg.adminReviewers);
+        const filteredSelf = (curAsg.selfReviewers || []).filter(id => !adminSet.has(id) && id !== revieweeId);
+        if (filteredSelf.length !== (curAsg.selfReviewers || []).length) {
+          curAsg.selfReviewers = filteredSelf;
+          curAsg._selfUpdatedAt = now;
+        }
+      } else {
+        const adminSet = new Set(curAsg.adminReviewers || []);
+        const validSelf = [...new Set(picked)].filter(id => !adminSet.has(id) && id !== revieweeId).slice(0, R360_SELF_MAX);
+        curAsg.selfReviewers = validSelf;
+        curAsg._selfUpdatedAt = now;
+      }
+      period.assignments[revieweeId] = curAsg;
+      save(); render();
+      toast(isAdminMode
+        ? `Đã cập nhật ${curAsg.adminReviewers.length}/${R360_ADMIN_MAX} người đánh giá (Admin set) cho ${reviewee.name}`
+        : `Đã lưu ${curAsg.selfReviewers.length}/${R360_SELF_MAX} người đánh giá tự chọn cho ${reviewee.name}`);
+    }, f => {
+      updatePickerState(f);
+    }, { saveText: 'Lưu danh sách' });
+  }
+
+  /* ---------- Modal Chấm điểm hài lòng 360° (1-5 + Điểm mạnh / Cần cải thiện) ---------- */
+  function r360RateModal(q, revieweeId) {
+    const reviewerId = curParticipantId();
+    const reviewee = participantById(revieweeId);
+    if (!reviewee || revieweeId === reviewerId) return;
+
+    const asg = get360Assignment(q, revieweeId);
+    if (!asg.adminSet.has(reviewerId) && !asg.selfSet.has(reviewerId)) {
+      toast('Bạn không nằm trong danh sách đánh giá nhân sự này!', true);
+      return;
+    }
+
+    const P = get360Period(q, false);
+    const isLocked = Boolean(P.locked);
+    const existing = get360Response(q, revieweeId, reviewerId);
+    const curScore = existing?.score || 0;
+    const levels = (typeof SATISFACTION_LEVELS !== 'undefined' && SATISFACTION_LEVELS.length === 5)
+      ? SATISFACTION_LEVELS
+      : [1, 2, 3, 4, 5].map(s => satInfo(s));
+
+    const scoreCards = levels.map(lv => `
+      <label class="r360-rate-opt ${curScore === lv.score ? 'active' : ''}" style="--lv-color:${lv.color}">
+        <input type="radio" name="score" value="${lv.score}" ${curScore === lv.score ? 'checked' : ''} ${isLocked ? 'disabled' : ''} />
+        <div class="r360-rate-num">${lv.score} ★</div>
+        <div class="r360-rate-lbl">${esc(lv.label)}</div>
+      </label>`).join('');
+
+    const html = `
+      <div class="field full">
+        <div class="r360-target-banner">
+          ${avatar(reviewee.initials, reviewee.color, 42)}
+          <div>
+            <div style="font-weight:800;font-size:15px">${esc(reviewee.name)}</div>
+            <div class="small muted">${esc(reviewee.title)} · ${esc(reviewee.deptName)} · Kỳ: <b>${r360PeriodTitle(q)}</b></div>
+          </div>
+          <span class="spacer"></span>
+          <span class="tag ${asg.adminSet.has(reviewerId) ? 'iid' : 'dept'}">${asg.adminSet.has(reviewerId) ? '👑 Admin chỉ định' : '🙋 Đồng nghiệp đề xuất'}</span>
+        </div>
+      </div>
+      <div class="field full">
+        <div class="r360-notice">🛡️ Đánh giá này được <b>ẩn danh hoàn toàn</b> với ${esc(reviewee.name)}. Vui lòng chia sẻ khách quan và mang tính xây dựng.</div>
+      </div>
+      <div class="field full">
+        <label>Mức độ hài lòng tổng thể (thang 1 – 5) *</label>
+        <div class="r360-rate-grid">${scoreCards}</div>
+      </div>
+      ${field('✨ Điểm mạnh nổi bật', `<textarea name="strengths" rows="3" ${isLocked ? 'readonly' : ''} placeholder="Ví dụ: Phối hợp nhanh, hỗ trợ đồng nghiệp nhiệt tình, chủ động giải quyết vấn đề...">${esc(existing?.strengths || '')}</textarea>`, true)}
+      ${field('🚀 Điểm cần cải thiện', `<textarea name="improvements" rows="3" ${isLocked ? 'readonly' : ''} placeholder="Ví dụ: Cần cập nhật tiến độ sớm hơn, chia sẻ thông tin rõ ràng hơn khi phối hợp liên phòng ban...">${esc(existing?.improvements || '')}</textarea>`, true)}
+    `;
+
+    openModal(
+      `★ Đánh giá 360° · ${reviewee.name}`,
+      html,
+      isLocked ? null : (fd, f) => {
+        const sc = +fd.get('score');
+        if (!sc || sc < 1 || sc > 5) {
+          toast('Vui lòng chọn mức độ hài lòng từ 1 đến 5 sao!', true);
+          return false;
+        }
+        const period = get360Period(q, true);
+        period.responses[r360RespKey(revieweeId, reviewerId)] = {
+          revieweeId,
+          reviewerId,
+          score: clamp(Math.round(sc), 1, 5),
+          strengths: String(fd.get('strengths') || '').trim(),
+          improvements: String(fd.get('improvements') || '').trim(),
+          updatedAt: new Date().toISOString(),
+          _updatedAt: nextTs()
+        };
+        save(); render();
+        toast(`Đã gửi đánh giá 360° (${sc}/5 ★) cho ${reviewee.name}`);
+      },
+      f => {
+        $$('.r360-rate-opt', f).forEach(lbl => {
+          const inp = $('input', lbl);
+          lbl.classList.toggle('active', Boolean(inp?.checked));
+        });
+      },
+      { viewOnly: isLocked, saveText: existing ? 'Cập nhật đánh giá' : 'Gửi đánh giá 360°' }
+    );
+  }
+
+  /* ---------- Modal Xem chi tiết 360° (Dành riêng cho Admin) ---------- */
+  function r360DetailModal(q, revieweeId) {
+    if (!isAdm()) return;
+    const reviewee = participantById(revieweeId);
+    if (!reviewee) return;
+    const stats = get360StatsForReviewee(q, revieweeId);
+    const asg = stats.assignment;
+    const si = satInfo(stats.avgScore);
+
+    const rows = asg.allReviewers.map(revId => {
+      const rev = participantById(revId);
+      const isAdminSrc = asg.adminSet.has(revId);
+      const resp = get360Response(q, revieweeId, revId);
+      const rsi = resp ? satInfo(resp.score) : null;
+      return `<tr>
+        <td><div class="row">${rev ? avatar(rev.initials, rev.color, 28) : ''}<div><div style="font-weight:700">${esc(rev?.name || revId)}</div><div class="small muted">${esc(rev?.deptName || '')}</div></div></div></td>
+        <td><span class="tag ${isAdminSrc ? 'iid' : 'dept'}">${isAdminSrc ? '👑 Admin set' : '🙋 Tự chọn'}</span></td>
+        <td class="num">${resp ? `<b style="color:${rsi.color}">${resp.score}/5 ★</b>` : '<span class="tag warn">Chưa nộp</span>'}</td>
+        <td class="small">${resp?.strengths ? esc(resp.strengths).replace(/\n/g, '<br>') : '<span class="muted">—</span>'}</td>
+        <td class="small">${resp?.improvements ? esc(resp.improvements).replace(/\n/g, '<br>') : '<span class="muted">—</span>'}</td>
+      </tr>`;
+    }).join('');
+
+    const html = `
+      <div class="field full">
+        <div class="r360-target-banner">
+          ${avatar(reviewee.initials, reviewee.color, 44)}
+          <div>
+            <div style="font-weight:800;font-size:16px">${esc(reviewee.name)}</div>
+            <div class="small muted">${esc(reviewee.title)} · ${esc(reviewee.deptName)} · Kỳ: <b>${r360PeriodTitle(q)}</b></div>
+          </div>
+          <span class="spacer"></span>
+          <div style="text-align:right">
+            <div style="font-size:20px;font-weight:800;color:${si.color}">${stats.avgScore !== null ? fmt(stats.avgScore, 2) + ' / 5 ★' : '–'}</div>
+            <div class="small muted">${stats.completedCount}/${stats.totalAssigned} lượt hoàn thành · ${esc(si.label)}</div>
+          </div>
+        </div>
+      </div>
+      <div class="field full">
+        <div class="table-wrap"><table>
+          <thead><tr><th>Người đánh giá (Góc nhìn Admin)</th><th>Nguồn</th><th class="num">Điểm</th><th>Điểm mạnh</th><th>Cần cải thiện</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="5" class="empty">Chưa thiết lập người đánh giá nào cho nhân sự này.</td></tr>'}</tbody>
+        </table></div>
+      </div>`;
+
+    openModal(`👁 Chi tiết Review 360° · ${reviewee.name}`, html, null, null, { viewOnly: true, xl: true });
   }
 
   /* ---------- Cây liên kết KPI ---------- */
@@ -2944,7 +3877,7 @@
 
   const RENDER = {
     dashboard: viewDashboard, iid: viewIid, depts: viewDepts, emps: viewEmps,
-    tracking: viewTracking, review: viewReview, cascade: viewCascade,
+    tracking: viewTracking, review: viewReview, review360: viewReview360, cascade: viewCascade,
     rules: viewRules, users: viewUsers
   };
 
@@ -2992,6 +3925,8 @@
       actionsHtml = `<div class="modal-actions"><button type="button" class="btn ghost" data-action="close-modal" id="modal-cancel">Hủy</button><button type="submit" class="btn" id="modal-save">${saveText}</button></div>`;
     }
 
+    f._kpiModalWired = false;
+    f._monthlyModalWired = false;
     f.innerHTML = html + actionsHtml;
     modalSubmit = isViewOnly ? null : onSubmit;
     modalInput = onInput || null;
@@ -3220,6 +4155,7 @@
     UI.selDept = u.deptId || null;
     UI.selEmp = u.empId || null;
     save(false); // Đăng nhập chỉ lưu phiên cục bộ, không ghi đè dữ liệu chung trên Server
+    if (isDirty()) pushServer(); // Nếu máy có thay đổi cục bộ chưa kịp đồng bộ trước đó thì đẩy lên ngay
     hideLoginOverlay();
     render(true);
     if (!serverOk && isAdm()) {
@@ -4040,18 +4976,40 @@
         direction: v.direction, aggregation: agg, type: v.type, frequency: v.frequency,
         owner: v.owner.trim(), source: v.source.trim(), linkTo: linkOpts ? (v.linkTo || null) : null,
         monthlyTargets: finalMonthlyTargets,
-        _updatedAt: Date.now()
+        _updatedAt: nextTs()
       };
-      if (old) Object.assign(old, patch); else list.push(Object.assign(k, patch));
+      // Luôn tra cứu lại danh sách KPI hiện tại từ S (tránh tham chiếu cũ nếu sync nền vừa thay thế S khi modal đang mở)
+      const liveList = container(scope, eid);
+      if (!liveList) { toast('Không tìm thấy đối tượng KPI để lưu, vui lòng thử lại!', true); return false; }
+      const liveOld = kid ? liveList.find(x => x.id === kid) : null;
+      if (liveOld) Object.assign(liveOld, patch);
+      else liveList.push(Object.assign(k, patch));
       computeRollups();
       save(); render();
-      toast(old ? 'Đã cập nhật KPI & chỉ tiêu tháng thành công' : 'Đã thêm KPI mới & thiết lập chỉ tiêu tháng');
+      toast(liveOld ? 'Đã cập nhật KPI & chỉ tiêu tháng thành công' : 'Đã thêm KPI mới & thiết lập chỉ tiêu tháng');
     }, f => {
       const modeSel = $('#f-rollup-mode', f);
       const targetInp = $('#f-target', f);
       const aggSel = $('#f-aggregation', f);
       const hint = $('#f-target-hint', f);
       const mtInps = $$('.f-mt-inp', f);
+
+      const updateHint = () => {
+        if (!hint) return;
+        const mode = modeSel?.value || 'manual';
+        const auto = calcRollup(mode);
+        if (mode !== 'manual' && auto !== null) {
+          hint.innerHTML = `<span style="color:var(--blue)">⚡ Tự động tính từ các KPI cấp dưới: <b>${fmt(auto)}</b>.</span>`;
+        } else {
+          hint.innerHTML = `<span class="muted">Nhập MT năm rồi bấm "⚡ Chia đều" hoặc nhập trực tiếp vào từng tháng bên dưới.</span>`;
+        }
+      };
+
+      if (f._kpiModalWired) {
+        updateHint();
+        return;
+      }
+      f._kpiModalWired = true;
 
       const distributeFromAnnual = () => {
         const t = +targetInp?.value || 0;
@@ -4092,17 +5050,6 @@
         sumToAnnual();
         toast('Đã cập nhật Mục tiêu năm từ các tháng T1–T12');
       });
-
-      const updateHint = () => {
-        if (!hint) return;
-        const mode = modeSel?.value || 'manual';
-        const auto = calcRollup(mode);
-        if (mode !== 'manual' && auto !== null) {
-          hint.innerHTML = `<span style="color:var(--blue)">⚡ Tự động tính từ các KPI cấp dưới: <b>${fmt(auto)}</b>.</span>`;
-        } else {
-          hint.innerHTML = `<span class="muted">Nhập MT năm rồi bấm "⚡ Chia đều" hoặc nhập trực tiếp vào từng tháng bên dưới.</span>`;
-        }
-      };
 
       modeSel?.addEventListener('change', () => {
         const mode = modeSel.value;
@@ -4237,11 +5184,12 @@
     }
 
     const persistMonthlyForm = (fd, silent = false) => {
-      if (!canEdit || !list.length) return false;
+      const liveList = container(curScope, curEid) || [];
+      if (!canEdit || !liveList.length) return false;
       const v = Object.fromEntries(fd);
-      const now = Date.now();
+      const now = nextTs();
       let changed = false;
-      list.forEach(k => {
+      liveList.forEach(k => {
         if (k.rollupMode && k.rollupMode !== 'manual') return;
         const yrRaw = v[`yr_${k.id}`];
         let yrVal = isNum(yrRaw) ? +yrRaw : k.target;
@@ -4323,6 +5271,8 @@
       persistMonthlyForm(fd, false);
       return true;
     }, f => {
+      if (f._monthlyModalWired) return;
+      f._monthlyModalWired = true;
       const distRow = tr => {
         const agg = tr.dataset.agg || 'sum';
         const yrInp = tr.querySelector('.modal-yr-cell');
@@ -4460,8 +5410,10 @@
       ${weightInputs('i_', S.iid, d.iidLinks)}
       <div class="weight-preview" id="wp"></div>`,
     fd => {
-      d.iidLinks = readWeights(fd, 'i_');
-      d._iidLinksUpdatedAt = Date.now();
+      const liveDept = deptById(id);
+      if (!liveDept) return false;
+      liveDept.iidLinks = readWeights(fd, 'i_');
+      liveDept._iidLinksUpdatedAt = nextTs();
       save(); render(); toast('Đã cập nhật liên kết KPI IID');
     },
     f => {
@@ -4491,11 +5443,13 @@
       ${eDepts.length ? weightInputs('d_', allDeptKpis, e.deptLinks) : '<div class="field full muted small">Nhân sự chưa thuộc bộ phận nào.</div>'}
       <div class="weight-preview" id="wp"></div>`,
     fd => {
-      const now = Date.now();
-      e.iidLinks = readWeights(fd, 'i_');
-      e.deptLinks = readWeights(fd, 'd_');
-      e._iidLinksUpdatedAt = now;
-      e._deptLinksUpdatedAt = now;
+      const liveEmp = empById(id);
+      if (!liveEmp) return false;
+      const now = nextTs();
+      liveEmp.iidLinks = readWeights(fd, 'i_');
+      liveEmp.deptLinks = readWeights(fd, 'd_');
+      liveEmp._iidLinksUpdatedAt = now;
+      liveEmp._deptLinksUpdatedAt = now;
       save(); render(); toast('Đã cập nhật liên kết KPI');
     },
     f => {
@@ -4983,7 +5937,7 @@
         if (!k) break;
         const def = defaultMonthTarget(k);
         k.monthlyTargets = Array(MONTHS.length).fill(def);
-        k._updatedAt = Date.now();
+        k._updatedAt = nextTs();
         computeRollups();
         save(); render();
         toast(`Đã chia đều MT năm (${fmt(k.target)}) sang 13 tháng cho "${k.name}": ${fmt(def)}/tháng`);
@@ -4998,7 +5952,7 @@
           k.target = k.aggregation === 'sum'
             ? Math.round(sum(vals27) * 100) / 100
             : Math.round((sum(vals27) / vals27.length) * 100) / 100;
-          k._updatedAt = Date.now();
+          k._updatedAt = nextTs();
           computeRollups();
           save(); render();
           toast(`Đã cập nhật MT năm cho "${k.name}" = ${fmt(k.target)} ${k.unit}`);
@@ -5043,6 +5997,57 @@
       case 'review-q': UI.reviewQ = +ds.val; render(); break;
       case 'review-filter': UI.reviewFilter = ds.val; render(); break;
       case 'review-edit': reviewModal(ds.type, ds.eid, ds.mode, ds.val); break;
+
+      // Review 360° Nội bộ
+      case 'r360-q': UI.r360Q = +ds.val; render(); break;
+      case 'r360-tab': UI.r360Tab = ds.val; render(); break;
+      case 'r360-toggle-lock': {
+        if (!isAdm()) break;
+        const qNum = +ds.q;
+        const period = get360Period(qNum, true);
+        period.locked = !period.locked;
+        period._lockedUpdatedAt = nextTs();
+        save(); render();
+        toast(period.locked
+          ? `🔒 Đã khóa kỳ Review 360° ${r360PeriodTitle(qNum)}`
+          : `🔓 Đã mở lại kỳ Review 360° ${r360PeriodTitle(qNum)}`);
+        break;
+      }
+      case 'r360-copy-prev': {
+        if (!isAdm()) break;
+        const qNum = +ds.q;
+        if (qNum <= 0) break;
+        const prev = get360Period(qNum - 1, false);
+        const prevKeys = Object.keys(prev.assignments || {});
+        if (!prevKeys.length) {
+          toast(`Kỳ trước (${r360PeriodTitle(qNum - 1)}) chưa có danh sách người đánh giá để sao chép.`, true);
+          break;
+        }
+        if (!confirm(`Sao chép danh sách người đánh giá từ "${r360PeriodTitle(qNum - 1)}" sang "${r360PeriodTitle(qNum)}"?\n(Chỉ sao chép cho những nhân sự chưa có danh sách ở kỳ này, không ghi đè dữ liệu đã thiết lập.)`)) break;
+        const cur = get360Period(qNum, true);
+        const now = Date.now();
+        let copied = 0;
+        prevKeys.forEach(rid => {
+          const srcA = prev.assignments[rid];
+          if (!srcA) return;
+          const existing = cur.assignments[rid];
+          if (existing && ((existing.adminReviewers?.length || 0) > 0 || (existing.selfReviewers?.length || 0) > 0)) return;
+          cur.assignments[rid] = {
+            adminReviewers: [...(srcA.adminReviewers || [])].slice(0, R360_ADMIN_MAX),
+            selfReviewers: [...(srcA.selfReviewers || [])].slice(0, R360_SELF_MAX),
+            _adminUpdatedAt: now,
+            _selfUpdatedAt: now
+          };
+          copied++;
+        });
+        save(); render();
+        toast(copied ? `Đã sao chép danh sách người đánh giá cho ${copied} nhân sự.` : 'Tất cả nhân sự ở kỳ này đã có danh sách người đánh giá.');
+        break;
+      }
+      case 'r360-assign-admin': r360AssignModal(+ds.q, ds.rid, 'admin'); break;
+      case 'r360-assign-self': r360AssignModal(+ds.q, ds.rid, 'self'); break;
+      case 'r360-rate': r360RateModal(+ds.q, ds.rid); break;
+      case 'r360-detail': r360DetailModal(+ds.q, ds.rid); break;
       case 'toggle': el.parentElement.classList.toggle('open'); break;
       case 'tree-all': $$('.tree .tree-node').forEach(n => { if (n.querySelector(':scope > .tree-children')) n.classList.toggle('open', ds.val === 'open'); }); break;
       case 'goto':
@@ -5065,8 +6070,20 @@
       saveUiPrefs(); render(); toast(`Kỳ dữ liệu: ${monthFull(S.currentMonth)}`);
     }
     else if (t.id === 'track-entity') { if (UI.trackLevel === 'dept') UI.trackDept = t.value; else UI.trackEmp = t.value; render(); }
+    else if (t.id === 'r360-dept-filter') { UI.r360Dept = t.value; render(); }
     else if (t.id === 'import-file') { if (t.files[0]) importJSON(t.files[0]); t.value = ''; }
     else if (t.classList.contains('cell-input') && !t.closest('#modal')) onCellChange(t);
+  });
+
+  document.addEventListener('input', ev => {
+    const t = ev.target;
+    if (t.id === 'r360-search-input') {
+      UI.r360Search = t.value;
+      const pos = t.selectionStart;
+      render();
+      const inp = $('#r360-search-input');
+      if (inp) { inp.focus(); try { inp.setSelectionRange(pos, pos); } catch (_) {} }
+    }
   });
 
   document.addEventListener('keydown', ev => {
@@ -5104,6 +6121,7 @@
     if (modalSubmit(new FormData(form), form) !== false) closeModal();
   });
   form.addEventListener('input', () => { if (modalInput) modalInput(form); });
+  form.addEventListener('change', () => { if (modalInput) modalInput(form); });
 
   const toggleSidebar = () => {
     if (window.innerWidth <= 1024) {
@@ -5155,9 +6173,18 @@
   }
 
   syncFromServer();
+  // Gia hạn phiên khi người dùng có thao tác và kiểm tra tự động hết hạn sau 30 phút không hoạt động
+  ['click', 'keydown', 'input', 'change', 'touchstart'].forEach(evName => {
+    document.addEventListener(evName, () => touchAuthSession(false), { passive: true, capture: true });
+  });
+  setInterval(checkSessionTimeout, 15000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkSessionTimeout();
+  });
   // Định kỳ lấy dữ liệu mới nhất từ Server (khi không đang chỉnh sửa) để các máy luôn thấy thay đổi của nhau
   setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, 30000);
-  window.addEventListener('focus', () => syncFromServer());
+  window.addEventListener('focus', () => { checkSessionTimeout(); syncFromServer(); });
+  window.addEventListener('online', () => { if (isLoggedIn && isDirty()) pushServer(); else syncFromServer(); });
   window.addEventListener('beforeunload', ev => {
     if (isLoggedIn && (SYNC.pushing || isDirty())) {
       ev.preventDefault();
