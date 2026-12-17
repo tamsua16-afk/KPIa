@@ -17,6 +17,7 @@
 
   const STORE = 'kpi2027_iid_v5';
   const STORE_BACKUP = 'kpi2027_iid_v5_backup';
+  const STORAGE_OVERRIDE_KEY = 'kpi2027_storage_override_v1';
   const ADMIN_ORIGIN_KEY = 'kpi2027_admin_origin';
   const AUTH_SESSION_KEY = 'kpi2027_auth_session_v1';
   const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // Tự động hết hạn phiên sau 30 phút không hoạt động
@@ -609,29 +610,117 @@
     return applyUiPrefs(merged);
   }
 
-  /* ---------- Đồng bộ dữ liệu bền vững trực tiếp với Máy chủ PHP (api.php) ----------
-     - Lưu trữ vĩnh viễn tại data/kpi_store.json + sao lưu xoay vòng theo giờ trên server (KHÔNG dùng dịch vụ tạm như ntfy.sh).
-     - Kiểm soát xung đột đa người dùng (HTTP 409 Conflict → tự động merge theo từng KPI/nhân sự rồi ghi lại, không mất dữ liệu).
-     - Không bao giờ ghi đè mù quáng localStorage khi tải từ server: luôn hợp nhất (merge) trừ khi Admin chủ động Reset/Import. */
+  /* ---------- Đồng bộ dữ liệu bền vững với Kho lưu trữ bên ngoài (Google Apps Script + Drive / Firebase Realtime DB / PHP) ----------
+     - Dành cho Hosting tĩnh (Plesk không bật được PHP): cấu hình trong file js/storage-config.js.
+     - Lưu trữ VĨNH VIỄN (KHÔNG hết hạn sau 3 giờ như ntfy.sh), có khóa đồng thời, kiểm soát xung đột (conflict → auto-merge) và sao lưu theo giờ.
+     - Không bao giờ ghi đè mù quáng localStorage khi tải về: luôn hợp nhất (merge) trừ khi Admin chủ động Reset/Import. */
   const SYNC = {
     ok: null,
-    status: 'idle', // 'idle' | 'syncing' | 'synced' | 'dirty' | 'php_disabled' | 'error'
+    status: 'idle', // 'idle' | 'syncing' | 'synced' | 'dirty' | 'not_configured' | 'php_disabled' | 'error'
     lastError: '',
     warned: false,
     pushing: null,
     pending: false,
     phpDisabled: false,
+    notConfigured: false,
     dirty: isDirty(),
     replacePending: false,
     lastServerUpdatedAt: 0,
+    lastFirebaseEtag: '',
     lastSyncAt: 0,
     pushTimer: null,
     retryTimer: null,
     lastFocusSyncAt: 0
   };
 
+  function getLocalStorageOverride() {
+    try {
+      const raw = localStorage.getItem(STORAGE_OVERRIDE_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      return (p && typeof p === 'object') ? p : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function setLocalStorageOverride(cfg) {
+    try {
+      if (!cfg) localStorage.removeItem(STORAGE_OVERRIDE_KEY);
+      else localStorage.setItem(STORAGE_OVERRIDE_KEY, JSON.stringify(cfg));
+    } catch (_) {}
+  }
+
+  function getStorageConfig() {
+    const fileCfg = (typeof window !== 'undefined' && window.KPI_STORAGE_CONFIG && typeof window.KPI_STORAGE_CONFIG === 'object')
+      ? window.KPI_STORAGE_CONFIG
+      : {};
+    const fileMode = String(fileCfg.mode || 'gas').trim().toLowerCase();
+    const fileGasUrl = String(fileCfg.gasUrl || '').trim();
+    const fileFbUrl = String(fileCfg.firebaseUrl || '').trim().replace(/\/+$/, '');
+
+    // Nếu file js/storage-config.js đã điền URL chính thức thì luôn ưu tiên file config chung cho toàn khối
+    if (fileMode === 'gas' && fileGasUrl) {
+      return { mode: 'gas', gasUrl: fileGasUrl, gasSecret: String(fileCfg.gasSecret || '').trim(), firebaseUrl: '', firebaseAuth: '', fromOverride: false };
+    }
+    if (fileMode === 'firebase' && fileFbUrl) {
+      return { mode: 'firebase', gasUrl: '', gasSecret: '', firebaseUrl: fileFbUrl, firebaseAuth: String(fileCfg.firebaseAuth || '').trim(), fromOverride: false };
+    }
+    if (fileMode === 'php') {
+      return { mode: 'php', gasUrl: '', gasSecret: '', firebaseUrl: '', firebaseAuth: '', fromOverride: false };
+    }
+
+    // Cho phép Admin cấu hình test tạm trên máy này trước khi dán vào js/storage-config.js
+    const ov = getLocalStorageOverride();
+    if (ov) {
+      const ovMode = String(ov.mode || 'gas').trim().toLowerCase();
+      const ovGas = String(ov.gasUrl || '').trim();
+      const ovFb = String(ov.firebaseUrl || '').trim().replace(/\/+$/, '');
+      if (ovMode === 'gas' && ovGas) {
+        return { mode: 'gas', gasUrl: ovGas, gasSecret: String(ov.gasSecret || '').trim(), firebaseUrl: '', firebaseAuth: '', fromOverride: true };
+      }
+      if (ovMode === 'firebase' && ovFb) {
+        return { mode: 'firebase', gasUrl: '', gasSecret: '', firebaseUrl: ovFb, firebaseAuth: String(ov.firebaseAuth || '').trim(), fromOverride: true };
+      }
+    }
+
+    return { mode: fileMode || 'gas', gasUrl: fileGasUrl, gasSecret: String(fileCfg.gasSecret || '').trim(), firebaseUrl: fileFbUrl, firebaseAuth: String(fileCfg.firebaseAuth || '').trim(), fromOverride: false };
+  }
+
+  function storageLabel(cfg = getStorageConfig()) {
+    if (cfg.mode === 'gas') return 'Google Drive';
+    if (cfg.mode === 'firebase') return 'Firebase DB';
+    return 'Server PHP';
+  }
+
+  function isStorageConfigured(cfg = getStorageConfig()) {
+    if (cfg.mode === 'gas') return /^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(\?.*)?$/i.test(cfg.gasUrl) || /^https?:\/\/.+/.test(cfg.gasUrl);
+    if (cfg.mode === 'firebase') return /^https?:\/\/.+/.test(cfg.firebaseUrl);
+    if (cfg.mode === 'php') return true;
+    return false;
+  }
+
   function apiUrl(qs = '') {
     return 'api.php' + (qs ? '?' + qs : '');
+  }
+
+  function buildGasUrl(cfg, params = {}) {
+    const base = cfg.gasUrl;
+    const sep = base.includes('?') ? '&' : '?';
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    if (cfg.gasSecret) qs.set('secret', cfg.gasSecret);
+    return base + sep + qs.toString();
+  }
+
+  function buildFirebaseUrl(cfg, path) {
+    const cleanPath = String(path || '').replace(/^\/+/, '');
+    const qs = new URLSearchParams();
+    if (cfg.firebaseAuth) qs.set('auth', cfg.firebaseAuth);
+    qs.set('_t', String(Date.now()));
+    return `${cfg.firebaseUrl}/${cleanPath}.json?${qs.toString()}`;
   }
 
   function saveLocalBackupSnapshot(stateObj) {
@@ -646,10 +735,9 @@
 
   function hasRealLocalData(d = S) {
     if (!d || !valid(d)) return false;
-    if (+d.updatedAt > 0) return true;
-    const deptKpis = (d.depts || []).reduce((acc, x) => acc + ((x.kpis || []).length), 0);
-    const empKpis = (d.emps || []).reduce((acc, x) => acc + ((x.kpis || []).length), 0);
-    return (d.users || []).length > 1 || deptKpis > 0 || empKpis > 0;
+    // buildCleanData() khởi tạo rỗng không có updatedAt (0) và chỉ có 1 tài khoản admin;
+    // dữ liệu thật (đã lưu cục bộ hoặc đã đồng bộ trước đó) luôn có updatedAt > 0 hoặc nhiều hơn 1 tài khoản.
+    return (+d.updatedAt > 0) || ((d.users || []).length > 1);
   }
 
   function canonicalDataSignature(d) {
@@ -663,7 +751,7 @@
         reviews: d.reviews || {},
         reviews360: d.reviews360 || {},
         deleted: d.deleted || {}
-      });
+      }, (k, v) => (k && k.charCodeAt(0) === 95 && !v ? undefined : v));
     } catch (_) {
       return '';
     }
@@ -681,85 +769,149 @@
   function updateSyncIndicator() {
     const btn = $('#btn-sync-status');
     if (!btn) return;
+    const cfg = getStorageConfig();
+    const labelName = storageLabel(cfg);
     btn.classList.remove('is-synced', 'is-syncing', 'is-dirty', 'is-error');
     const dot = btn.querySelector('.sync-dot');
     const lbl = btn.querySelector('.sync-label');
     if (SYNC.pushing || SYNC.status === 'syncing') {
       btn.classList.add('is-syncing');
       if (lbl) lbl.textContent = 'Đang đồng bộ...';
-      btn.title = 'Đang đồng bộ dữ liệu với máy chủ (api.php)...';
+      btn.title = `Đang đồng bộ dữ liệu với ${labelName}...`;
+    } else if (SYNC.notConfigured || SYNC.status === 'not_configured' || !isStorageConfigured(cfg)) {
+      btn.classList.add('is-error');
+      if (lbl) lbl.textContent = 'Chưa cấu hình Cloud!';
+      btn.title = 'Chưa gắn URL lưu trữ bên ngoài (Google Apps Script hoặc Firebase). Bấm để xem hướng dẫn cài đặt 2 phút!';
     } else if (SYNC.phpDisabled || SYNC.status === 'php_disabled') {
       btn.classList.add('is-error');
       if (lbl) lbl.textContent = 'Chưa bật PHP!';
-      btn.title = 'Hosting chưa bật PHP (api.php chưa chạy). Bấm để xem hướng dẫn khắc phục và sao lưu!';
+      btn.title = 'Hosting chưa bật PHP. Hãy chuyển sang lưu trữ bên ngoài (Google Apps Script / Firebase) trong js/storage-config.js!';
     } else if (SYNC.status === 'error' || (SYNC.ok === false && SYNC.lastError)) {
       btn.classList.add('is-error');
-      if (lbl) lbl.textContent = 'Lỗi lưu Server';
-      btn.title = `Lỗi đồng bộ: ${SYNC.lastError}. Bấm để thử lại hoặc xem chi tiết.`;
+      if (lbl) lbl.textContent = 'Lỗi đồng bộ';
+      btn.title = `Lỗi đồng bộ ${labelName}: ${SYNC.lastError}. Bấm để kiểm tra & thử lại.`;
     } else if (isDirty() || SYNC.status === 'dirty') {
       btn.classList.add('is-dirty');
       if (lbl) lbl.textContent = 'Chưa đồng bộ';
-      btn.title = 'Có thay đổi trên máy chưa gửi xong lên Server. Bấm để đồng bộ ngay.';
+      btn.title = `Có thay đổi trên máy chưa đẩy lên ${labelName}. Bấm để đồng bộ ngay.`;
     } else if (SYNC.ok === true || SYNC.status === 'synced') {
       btn.classList.add('is-synced');
-      if (lbl) lbl.textContent = 'Đã lưu Server';
-      btn.title = `Dữ liệu đã lưu vĩnh viễn trên Server (api.php)${SYNC.lastSyncAt ? ' lúc ' + formatSyncTime(SYNC.lastSyncAt) : ''}. Bấm để đồng bộ lại ngay.`;
+      if (lbl) lbl.textContent = `Đã lưu ${labelName}`;
+      btn.title = `Dữ liệu đã lưu vĩnh viễn trên ${labelName}${SYNC.lastSyncAt ? ' lúc ' + formatSyncTime(SYNC.lastSyncAt) : ''}. Bấm để đồng bộ hoặc xem thông tin.`;
     } else {
-      if (lbl) lbl.textContent = 'Kiểm tra Server';
-      btn.title = 'Bấm để đồng bộ dữ liệu với máy chủ (api.php)';
+      if (lbl) lbl.textContent = `Kiểm tra ${labelName}`;
+      btn.title = `Bấm để kiểm tra kết nối ${labelName}`;
     }
     if (dot) dot.setAttribute('aria-hidden', 'true');
   }
 
-  async function checkServerHealth() {
+  async function checkServerHealth(customCfg = null) {
+    const cfg = customCfg || getStorageConfig();
+    if (!isStorageConfigured(cfg)) {
+      return { ok: false, notConfigured: true, mode: cfg.mode, error: 'Chưa điền URL kho lưu trữ bên ngoài trong js/storage-config.js' };
+    }
     try {
+      if (cfg.mode === 'gas') {
+        const res = await fetchWithTimeout(buildGasUrl(cfg, { action: 'health', _t: Date.now() }), { method: 'GET', redirect: 'follow' }, 12000);
+        const data = await readJsonResponse(res, 'gas');
+        if (res.ok && data?.ok) return { ok: true, mode: 'gas', ...data };
+        return { ok: false, mode: 'gas', error: data?.error || `HTTP ${res.status}` };
+      }
+      if (cfg.mode === 'firebase') {
+        const res = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_meta'), { method: 'GET', cache: 'no-store' }, 10000);
+        const data = await readJsonResponse(res, 'firebase');
+        if (res.ok) {
+          return {
+            ok: true,
+            mode: 'firebase',
+            storage: 'firebase',
+            writable: true,
+            hasData: Boolean(data && data.updatedAt),
+            updatedAt: +(data?.updatedAt) || 0,
+            bytes: +(data?.bytes) || 0
+          };
+        }
+        return { ok: false, mode: 'firebase', error: data?.error || `HTTP ${res.status}` };
+      }
       const res = await fetchWithTimeout(apiUrl('health=1&_t=' + Date.now()), { cache: 'no-store' }, 8000);
-      const data = await readJsonResponse(res);
+      const data = await readJsonResponse(res, 'php');
       if (res.ok && data?.ok) {
         SYNC.phpDisabled = false;
-        return { ok: true, ...data };
+        return { ok: true, mode: 'php', ...data };
       }
-      return { ok: false, error: data?.error || `HTTP ${res.status}` };
+      return { ok: false, mode: 'php', error: data?.error || `HTTP ${res.status}` };
     } catch (e) {
-      return { ok: false, phpDisabled: e.message === 'PHP_DISABLED', error: e.message || 'Không kết nối được api.php' };
+      return { ok: false, mode: cfg.mode, phpDisabled: e.message === 'PHP_DISABLED', error: formatSyncErrorMessage(e, cfg) };
     }
   }
 
   async function openSyncStatusModal() {
-    const health = await checkServerHealth();
-    const statusBanner = health.ok
-      ? (health.writable
-        ? `<div class="sync-diag-box ok"><b>✅ Máy chủ PHP đang hoạt động ổn định</b><div class="small">PHP ${esc(health.php || '')} · Dữ liệu lưu vĩnh viễn tại <code>data/kpi_store.json</code> (${fmt(Math.round((health.bytes || 0) / 1024), 1)} KB) · Đang có <b>${health.backups || 0}</b> bản sao lưu tự động trên server.</div></div>`
-        : `<div class="sync-diag-box err"><b>⚠️ PHP đã bật nhưng thư mục <code>data/</code> chưa có quyền ghi!</b><div class="small">Hãy vào Plesk / cPanel → File Manager → đặt quyền (Permissions) cho thư mục <code>data</code> là <b>775</b> hoặc <b>755</b> (chủ sở hữu web server có quyền Write).</div></div>`)
-      : `<div class="sync-diag-box err">
-          <b>🔴 Hosting chưa chạy được <code>api.php</code> (${health.phpDisabled ? 'PHP đang bị tắt' : esc(health.error)})</b>
-          <div class="small" style="margin-top:6px;line-height:1.6">
-            Dữ liệu KPI hiện <b>chỉ nằm tạm trong trình duyệt này</b> và chưa thể lưu chung cho các bộ phận.<br>
-            <b>Cách khắc phục (1 phút):</b><br>
-            1. Đăng nhập <b>Plesk / cPanel</b> của tên miền này.<br>
-            2. Vào <b>Hosting Settings / PHP Settings</b> → tích chọn <b>Bật PHP (PHP 7.4 / 8.x)</b> → bấm <b>OK / Apply</b>.<br>
-            3. Đảm bảo thư mục <code>data/</code> có quyền ghi (<code>775</code>).<br>
-            4. Quay lại trang này và bấm <b>"🔄 Đồng bộ ngay"</b> bên dưới — toàn bộ dữ liệu trên máy bạn sẽ tự động lưu lên máy chủ.
-          </div>
-        </div>`;
+    const cfg = getStorageConfig();
+    const health = await checkServerHealth(cfg);
+    const labelName = storageLabel(cfg);
+
+    let statusBanner = '';
+    if (health.ok && health.writable !== false) {
+      const extraInfo = cfg.mode === 'gas'
+        ? `Thư mục Google Drive: <code>${esc(health.folder || 'KPI_2027_IID_Storage')}</code> · Dung lượng: <b>${fmt(Math.round((health.bytes || 0) / 1024), 1)} KB</b> · Đang có <b>${health.backups || 0}</b> bản sao lưu tự động.`
+        : (cfg.mode === 'firebase'
+          ? `Firebase Realtime Database · Dung lượng: <b>${fmt(Math.round((health.bytes || 0) / 1024), 1)} KB</b> · Lưu trữ vĩnh viễn theo thời gian thực.`
+          : `PHP ${esc(health.php || '')} · <code>data/kpi_store.json</code> (${fmt(Math.round((health.bytes || 0) / 1024), 1)} KB) · <b>${health.backups || 0}</b> bản backup.`);
+      const ovWarn = cfg.fromOverride
+        ? `<div class="small" style="margin-top:6px;color:var(--yellow-text)">⚠️ URL này mới đang lưu tạm trên trình duyệt này. Hãy dán URL vào file <code>js/storage-config.js</code> và đẩy lên Plesk để toàn bộ các bộ phận cùng đồng bộ!</div>`
+        : '';
+      statusBanner = `<div class="sync-diag-box ok"><b>✅ Kết nối ${esc(labelName)} đang hoạt động ổn định</b><div class="small" style="margin-top:4px">${extraInfo}</div>${ovWarn}</div>`;
+    } else if (health.notConfigured) {
+      statusBanner = `<div class="sync-diag-box err">
+        <b>🔴 Chưa cấu hình Kho lưu trữ bên ngoài (Plesk không bật PHP)</b>
+        <div class="small" style="margin-top:6px;line-height:1.6">
+          Dữ liệu KPI hiện <b>chỉ lưu tạm trên máy tính này</b>. Để lưu vĩnh viễn cho toàn khối (miễn phí 100%, mất 2 phút):<br>
+          <b>Cách 1 — Google Apps Script + Google Drive (Khuyên dùng):</b><br>
+          1. Mở <b>script.google.com</b> → tạo dự án mới → dán toàn bộ code trong file <code>google-apps-script/Code.gs</code>.<br>
+          2. Bấm <b>Deploy → New deployment → Web app</b> (Execute as: <i>Me</i> · Who has access: <i>Anyone</i>) → copy <b>Web app URL</b>.<br>
+          3. Dán URL đó vào trường <code>gasUrl</code> trong file <code>js/storage-config.js</code> và đẩy lên Plesk (hoặc test thử ngay ở ô bên dưới).<br>
+          <b>Cách 2 — Firebase Realtime Database:</b> tạo DB miễn phí tại <b>console.firebase.google.com</b>, đổi <code>mode: 'firebase'</code> và dán URL vào <code>firebaseUrl</code> trong <code>js/storage-config.js</code>.
+        </div>
+      </div>`;
+    } else {
+      statusBanner = `<div class="sync-diag-box err">
+        <b>🔴 Chưa kết nối được ${esc(labelName)}</b>
+        <div class="small" style="margin-top:6px;line-height:1.6">Chi tiết: <b>${esc(health.error || 'Không rõ nguyên nhân')}</b><br>Kiểm tra lại URL trong <code>js/storage-config.js</code> (với Google Apps Script, đảm bảo quyền truy cập Web App là <b>Anyone</b>).</div>
+      </div>`;
+    }
 
     const lastSyncTxt = SYNC.lastSyncAt ? formatSyncTime(SYNC.lastSyncAt) : 'Chưa đồng bộ trong phiên này';
     const localUpdatedTxt = S.updatedAt ? new Date(S.updatedAt).toLocaleString('vi-VN') : 'Chưa có';
-    const pendingTxt = isDirty() ? '<b style="color:var(--orange)">Có thay đổi chưa đẩy lên Server</b>' : '<b style="color:var(--green)">Tất cả thay đổi đã gửi xong</b>';
+    const pendingTxt = isDirty() ? '<b style="color:var(--orange)">Có thay đổi chưa đẩy lên Cloud</b>' : '<b style="color:var(--green)">Tất cả thay đổi đã lưu xong</b>';
+    const showQuickConnect = isAdm() || health.notConfigured || cfg.fromOverride;
 
-    openModal('☁ Trạng thái lưu trữ & Đồng bộ Server', `
+    openModal('☁ Trạng thái lưu trữ & Đồng bộ Cloud', `
       <div class="field full">${statusBanner}</div>
       <div class="field full">
         <div class="sync-diag-meta">
+          <div><span class="muted small">Kho lưu trữ đang dùng:</span> <b>${esc(labelName)}</b> (${esc(cfg.mode.toUpperCase())})</div>
           <div><span class="muted small">Lần đồng bộ gần nhất:</span> <b>${esc(lastSyncTxt)}</b></div>
           <div><span class="muted small">Mốc dữ liệu hiện tại:</span> <b>${esc(localUpdatedTxt)}</b></div>
           <div><span class="muted small">Trạng thái thay đổi cục bộ:</span> ${pendingTxt}</div>
-          ${SYNC.lastError ? `<div><span class="muted small">Thông báo lỗi gần nhất:</span> <b style="color:var(--red)">${esc(SYNC.lastError)}</b></div>` : ''}
+          ${SYNC.lastError ? `<div><span class="muted small">Lỗi gần nhất:</span> <b style="color:var(--red)">${esc(SYNC.lastError)}</b></div>` : ''}
         </div>
       </div>
+      ${showQuickConnect ? `
+      <div class="field full" style="border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:#f8fafc">
+        <b class="small" style="color:var(--navy)">🔧 Kiểm tra nhanh / Gắn URL lưu trữ (Admin)</b>
+        <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+          <select id="sync-cfg-mode" style="width:210px">
+            <option value="gas" ${cfg.mode === 'gas' ? 'selected' : ''}>Google Apps Script (Drive)</option>
+            <option value="firebase" ${cfg.mode === 'firebase' ? 'selected' : ''}>Firebase Realtime DB</option>
+          </select>
+          <input type="url" id="sync-cfg-url" style="flex:1;min-width:240px" value="${esc(cfg.mode === 'firebase' ? cfg.firebaseUrl : cfg.gasUrl)}" placeholder="Dán URL https://script.google.com/macros/s/.../exec hoặc Firebase URL" />
+          <button type="button" class="btn sm" id="btn-modal-test-save-url">🔌 Kết nối & Test</button>
+        </div>
+        <div id="sync-cfg-feedback" class="small muted" style="margin-top:6px">Sau khi test OK, hãy dán cùng URL này vào <code>js/storage-config.js</code> để áp dụng cho toàn bộ 61 tài khoản.</div>
+      </div>` : ''}
       <div class="field full">
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn sm" id="btn-modal-sync-now">🔄 Đồng bộ ngay với Server</button>
+          <button type="button" class="btn sm" id="btn-modal-sync-now">🔄 Đồng bộ ngay</button>
           <button type="button" class="btn sm ghost" id="btn-modal-export-backup">⇩ Xuất JSON sao lưu ngay</button>
         </div>
       </div>
@@ -768,18 +920,47 @@
       if (submitBtn) submitBtn.textContent = 'Đóng';
       $('#btn-modal-sync-now', f)?.addEventListener('click', async () => {
         SYNC.phpDisabled = false;
+        SYNC.notConfigured = false;
         SYNC.warned = false;
         closeModal();
-        toast('🔄 Đang kết nối và đồng bộ với máy chủ...');
+        toast(`🔄 Đang đồng bộ với ${storageLabel()}...`);
         const ok = isDirty() ? (await pushServer())?.ok : await syncFromServer({ force: true });
-        if (ok) toast('✅ Đã đồng bộ dữ liệu thành công với máy chủ!');
-        else toast(`⚠️ Đồng bộ thất bại: ${SYNC.lastError || 'Không kết nối được api.php'}`, true);
+        if (ok) toast(`✅ Đã đồng bộ thành công với ${storageLabel()}!`);
+        else toast(`⚠️ Đồng bộ thất bại: ${SYNC.lastError || 'Không kết nối được kho lưu trữ'}`, true);
       });
       $('#btn-modal-export-backup', f)?.addEventListener('click', () => exportJSON());
+      $('#btn-modal-test-save-url', f)?.addEventListener('click', async () => {
+        const modeVal = $('#sync-cfg-mode', f)?.value || 'gas';
+        const urlVal = String($('#sync-cfg-url', f)?.value || '').trim().replace(/\/+$/, '');
+        const fb = $('#sync-cfg-feedback', f);
+        if (!/^https?:\/\/.+/.test(urlVal)) {
+          if (fb) fb.innerHTML = '<span style="color:var(--red)">⚠️ Vui lòng nhập URL hợp lệ bắt đầu bằng https://</span>';
+          return;
+        }
+        if (fb) fb.innerHTML = '⏳ Đang kiểm tra kết nối...';
+        const testCfg = modeVal === 'firebase'
+          ? { mode: 'firebase', gasUrl: '', gasSecret: '', firebaseUrl: urlVal, firebaseAuth: '' }
+          : { mode: 'gas', gasUrl: urlVal, gasSecret: cfg.gasSecret || '', firebaseUrl: '', firebaseAuth: '' };
+        const res = await checkServerHealth(testCfg);
+        if (res.ok) {
+          setLocalStorageOverride(testCfg);
+          SYNC.notConfigured = false;
+          SYNC.phpDisabled = false;
+          SYNC.warned = false;
+          if (fb) fb.innerHTML = `<span style="color:var(--green)">✅ Kết nối thành công! Đã lưu tạm trên máy này — hãy dán URL vào <code>js/storage-config.js</code> để cả khối cùng dùng.</span>`;
+          updateSyncIndicator();
+          if (isLoggedIn) {
+            if (isDirty()) pushServer();
+            else syncFromServer({ force: true });
+          }
+        } else {
+          if (fb) fb.innerHTML = `<span style="color:var(--red)">❌ Không kết nối được: ${esc(res.error || 'Lỗi không xác định')}</span>`;
+        }
+      });
     });
   }
 
-  async function fetchWithTimeout(url, opts = {}, timeoutMs = 12000) {
+  async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
     if (typeof AbortController === 'undefined') return fetch(url, opts);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -795,49 +976,196 @@
     const wait = Math.max(5000, delayMs);
     SYNC.retryTimer = setTimeout(() => {
       SYNC.retryTimer = null;
-      if (isDirty() && isLoggedIn && !SYNC.pushing) pushServer();
+      if (isDirty() && isLoggedIn && !SYNC.pushing && isStorageConfigured()) pushServer();
     }, wait);
   }
 
-  async function readJsonResponse(res) {
+  async function readJsonResponse(res, mode = 'php') {
     const text = await res.text();
     try {
       return JSON.parse(text);
     } catch (_) {
       const snippet = text.trim().slice(0, 120);
-      if (snippet.startsWith('<?php') || snippet.toLowerCase().startsWith('<!doctype') || snippet.startsWith('<html') || res.status === 404 || res.status === 405) {
+      if (mode === 'php' && (snippet.startsWith('<?php') || snippet.toLowerCase().startsWith('<!doctype') || snippet.startsWith('<html') || res.status === 404 || res.status === 405)) {
         SYNC.phpDisabled = true;
         throw new Error('PHP_DISABLED');
       }
-      throw new Error(`Phản hồi không hợp lệ từ api.php (HTTP ${res.status}).`);
+      if (mode === 'gas' && (snippet.toLowerCase().startsWith('<!doctype') || snippet.startsWith('<html'))) {
+        throw new Error('Google Apps Script trả về trang HTML (hãy kiểm tra Deploy Web App với quyền "Who has access: Anyone" và dùng đúng link /exec)');
+      }
+      throw new Error(`Phản hồi không hợp lệ từ ${mode.toUpperCase()} (HTTP ${res.status}).`);
     }
   }
 
-  function formatSyncErrorMessage(err) {
-    if (!err) return 'Không kết nối được máy chủ (api.php)';
+  function formatSyncErrorMessage(err, cfg = getStorageConfig()) {
+    const name = storageLabel(cfg);
+    if (!err) return `Không kết nối được ${name}`;
     const msg = typeof err === 'string' ? err : (err.message || '');
+    if (msg === 'NOT_CONFIGURED') {
+      return 'Chưa cấu hình URL kho lưu trữ bên ngoài trong js/storage-config.js (Google Apps Script hoặc Firebase)!';
+    }
     if (msg === 'PHP_DISABLED') {
-      return 'Hosting chưa bật PHP (api.php chưa chạy). Hãy bật PHP trên Plesk/cPanel để lưu dữ liệu chung!';
+      return 'Hosting chưa bật PHP. Hãy cấu hình Google Apps Script hoặc Firebase trong js/storage-config.js!';
     }
     if (err.name === 'AbortError') {
-      return 'Kết nối đến máy chủ api.php bị quá thời gian chờ (timeout)';
+      return `Kết nối đến ${name} bị quá thời gian chờ (timeout)`;
     }
-    return msg || 'Không kết nối được máy chủ (api.php)';
+    return msg || `Không kết nối được ${name}`;
   }
 
-  function reportSyncError(msg, isPhpDisabled = false) {
+  function reportSyncError(msg, statusOverride = 'error') {
     SYNC.ok = false;
-    SYNC.status = isPhpDisabled ? 'php_disabled' : 'error';
+    SYNC.status = statusOverride;
     SYNC.lastError = msg;
     updateSyncIndicator();
     console.warn('[KPI sync]', msg);
     if (isLoggedIn && !SYNC.warned) {
       SYNC.warned = true;
-      toast(`⚠️ Chưa lưu được lên máy chủ: ${msg}. Dữ liệu tạm giữ trên trình duyệt — bấm vào trạng thái góc trên để kiểm tra.`, true);
+      toast(`⚠️ Chưa lưu được lên Cloud: ${msg}. Dữ liệu tạm giữ trên trình duyệt — bấm vào nút trạng thái góc trên để kiểm tra.`, true);
     }
   }
 
+  function unwrapFirebaseState(raw) {
+    if (!raw) return null;
+    if (typeof raw === 'object' && typeof raw.json === 'string') {
+      try {
+        const parsed = JSON.parse(raw.json);
+        if (valid(parsed)) return parsed;
+      } catch (_) {}
+    }
+    if (valid(raw)) return raw;
+    return null;
+  }
+
+  async function remotePushOnce(cfg, stateObj, baseUpdatedAt, isReplace) {
+    if (cfg.mode === 'gas') {
+      // Dùng text/plain để tránh CORS preflight OPTIONS (Google Apps Script không hỗ trợ OPTIONS)
+      const bodyStr = JSON.stringify({
+        secret: cfg.gasSecret || '',
+        payload: stateObj,
+        baseUpdatedAt: baseUpdatedAt || 0,
+        replace: Boolean(isReplace)
+      });
+      const res = await fetchWithTimeout(cfg.gasUrl, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyStr
+      }, 25000);
+      const data = await readJsonResponse(res, 'gas');
+      if (data?.conflict && valid(data.data)) {
+        return { ok: false, conflict: true, updatedAt: +data.updatedAt || +data.data.updatedAt || 0, data: data.data };
+      }
+      if (res.ok && data?.ok) {
+        return { ok: true, updatedAt: +data.updatedAt || stateObj.updatedAt };
+      }
+      return { ok: false, retryable: Boolean(data?.retryable), error: data?.error || `Google Apps Script từ chối lưu (HTTP ${res.status})` };
+    }
+
+    if (cfg.mode === 'firebase') {
+      // Kiểm tra xung đột trước khi ghi bằng ETag / kpi_meta
+      if (!isReplace) {
+        const metaRes = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_meta'), { method: 'GET', cache: 'no-store' }, 10000);
+        const meta = await readJsonResponse(metaRes, 'firebase');
+        const srvTs = +(meta?.updatedAt) || 0;
+        if (srvTs > 0 && srvTs > (baseUpdatedAt || 0)) {
+          const fullRes = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_store'), {
+            method: 'GET',
+            headers: { 'X-Firebase-ETag': 'true' },
+            cache: 'no-store'
+          }, 15000);
+          SYNC.lastFirebaseEtag = fullRes.headers?.get?.('ETag') || '';
+          const fullRaw = await readJsonResponse(fullRes, 'firebase');
+          const fullData = unwrapFirebaseState(fullRaw);
+          if (fullData) {
+            return { ok: false, conflict: true, updatedAt: srvTs, data: fullData };
+          }
+        }
+      }
+
+      // Lưu dưới dạng chuỗi JSON trong { json, updatedAt, replaceAt } để Firebase KHÔNG làm mất mảng rỗng [] hoặc phần tử null
+      const putHeaders = { 'Content-Type': 'application/json' };
+      if (!isReplace && SYNC.lastFirebaseEtag) {
+        putHeaders['If-Match'] = SYNC.lastFirebaseEtag;
+      }
+      const wrapped = {
+        json: JSON.stringify(stateObj),
+        updatedAt: stateObj.updatedAt,
+        replaceAt: +stateObj.replaceAt || 0
+      };
+      const putRes = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_store'), {
+        method: 'PUT',
+        headers: putHeaders,
+        body: JSON.stringify(wrapped)
+      }, 20000);
+
+      if (putRes.status === 412) {
+        // ETag xung đột: có máy khác vừa ghi trước trong tích tắc → lấy bản mới nhất để merge
+        const fullRes = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_store'), {
+          method: 'GET',
+          headers: { 'X-Firebase-ETag': 'true' },
+          cache: 'no-store'
+        }, 15000);
+        SYNC.lastFirebaseEtag = fullRes.headers?.get?.('ETag') || '';
+        const fullRaw = await readJsonResponse(fullRes, 'firebase');
+        const fullData = unwrapFirebaseState(fullRaw);
+        if (fullData) {
+          return { ok: false, conflict: true, updatedAt: +fullData.updatedAt || +(fullRaw?.updatedAt) || 0, data: fullData };
+        }
+        return { ok: false, retryable: true, error: 'Xung đột đồng thời trên Firebase, đang thử lại...' };
+      }
+
+      if (!putRes.ok) {
+        const errData = await readJsonResponse(putRes, 'firebase').catch(() => ({}));
+        return { ok: false, error: errData?.error || `Firebase từ chối lưu (HTTP ${putRes.status})` };
+      }
+      SYNC.lastFirebaseEtag = putRes.headers?.get?.('ETag') || '';
+
+      // Cập nhật node meta siêu nhẹ cho polling nhanh
+      await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_meta'), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          updatedAt: stateObj.updatedAt,
+          replaceAt: +stateObj.replaceAt || 0,
+          bytes: wrapped.json.length
+        })
+      }, 10000).catch(() => null);
+
+      return { ok: true, updatedAt: stateObj.updatedAt };
+    }
+
+    // Chế độ PHP nội bộ (api.php)
+    const bodyStr = JSON.stringify({
+      payload: stateObj,
+      baseUpdatedAt: baseUpdatedAt || 0,
+      replace: Boolean(isReplace)
+    });
+    const res = await fetchWithTimeout(apiUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyStr,
+      cache: 'no-store'
+    }, 15000);
+    const data = await readJsonResponse(res, 'php');
+    if ((res.status === 409 || data?.conflict) && valid(data?.data)) {
+      return { ok: false, conflict: true, updatedAt: +data.updatedAt || +data.data.updatedAt || 0, data: data.data };
+    }
+    if (res.ok && data?.ok) {
+      return { ok: true, updatedAt: +data.updatedAt || stateObj.updatedAt };
+    }
+    const isPhpOff = res.status === 404 || res.status === 405;
+    return { ok: false, phpDisabled: isPhpOff, error: data?.error || `Máy chủ từ chối lưu (HTTP ${res.status})` };
+  }
+
   async function doPush() {
+    const cfg = getStorageConfig();
+    if (!isStorageConfigured(cfg)) {
+      SYNC.notConfigured = true;
+      reportSyncError(formatSyncErrorMessage({ message: 'NOT_CONFIGURED' }, cfg), 'not_configured');
+      return { ok: false, error: SYNC.lastError };
+    }
+
     if (!S.updatedAt) S.updatedAt = Date.now();
     const isReplace = Boolean(SYNC.replacePending);
     SYNC.status = 'syncing';
@@ -848,26 +1176,14 @@
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const pushedTs = S.updatedAt;
-      const bodyStr = JSON.stringify({
-        payload: S,
-        baseUpdatedAt: SYNC.lastServerUpdatedAt || 0,
-        replace: isReplace
-      });
-
       try {
-        const res = await fetchWithTimeout(apiUrl(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: bodyStr,
-          cache: 'no-store'
-        }, 15000);
-        const data = await readJsonResponse(res);
+        const res = await remotePushOnce(cfg, S, SYNC.lastServerUpdatedAt || 0, isReplace);
 
-        // Máy chủ trả về 409 Conflict: có bộ phận khác vừa lưu trước → tự động hợp nhất (merge) rồi thử ghi lại
-        if (res.status === 409 && data?.conflict && valid(data.data)) {
+        // Có bộ phận khác vừa lưu trước → tự động hợp nhất (merge) theo từng KPI/nhân sự rồi ghi lại
+        if (res.conflict && valid(res.data)) {
           saveLocalBackupSnapshot(S);
-          const srvTs = +data.updatedAt || +data.data.updatedAt || 0;
-          const merged = mergeStates(data.data, S, true);
+          const srvTs = +res.updatedAt || +res.data.updatedAt || 0;
+          const merged = mergeStates(res.data, S, true);
           const realU = authUser(merged.users);
           if (realU) merged.currentUserId = realU.id;
           merged.updatedAt = Math.max(Date.now(), srvTs + 1, +S.updatedAt || 0);
@@ -882,8 +1198,9 @@
           return { ok: false, error: SYNC.lastError };
         }
 
-        if (res.ok && data?.ok) {
-          const finalTs = +data.updatedAt || pushedTs;
+        if (res.ok) {
+          const finalTs = +res.updatedAt || pushedTs;
+          SYNC.notConfigured = false;
           SYNC.phpDisabled = false;
           SYNC.ok = true;
           SYNC.status = 'synced';
@@ -907,16 +1224,18 @@
           return { ok: true };
         }
 
-        const errMsg = data?.error || `Máy chủ từ chối lưu dữ liệu (HTTP ${res.status})`;
-        const isPhpOff = res.status === 404 || res.status === 405;
-        if (isPhpOff) SYNC.phpDisabled = true;
-        reportSyncError(isPhpOff ? formatSyncErrorMessage({ message: 'PHP_DISABLED' }) : errMsg, isPhpOff);
-        scheduleDirtyRetry(15000);
+        if (res.phpDisabled) {
+          SYNC.phpDisabled = true;
+          reportSyncError(formatSyncErrorMessage({ message: 'PHP_DISABLED' }, cfg), 'php_disabled');
+        } else {
+          reportSyncError(res.error || `Không lưu được lên ${storageLabel(cfg)}`, 'error');
+        }
+        scheduleDirtyRetry(res.retryable ? 6000 : 15000);
         return { ok: false, error: SYNC.lastError };
       } catch (e) {
         const isPhpOff = e.message === 'PHP_DISABLED';
         if (isPhpOff) SYNC.phpDisabled = true;
-        reportSyncError(formatSyncErrorMessage(e), isPhpOff);
+        reportSyncError(formatSyncErrorMessage(e, cfg), isPhpOff ? 'php_disabled' : 'error');
         scheduleDirtyRetry(15000);
         return { ok: false, error: SYNC.lastError };
       }
@@ -924,7 +1243,7 @@
     return { ok: false, error: SYNC.lastError };
   }
 
-  // Gộp các lần lưu liên tiếp (debounce ngắn 350ms cho server PHP cục bộ)
+  // Gộp các lần lưu liên tiếp (debounce ngắn 500ms cho Cloud ngoài, 350ms cho PHP nội bộ)
   function schedulePush(immediate = false) {
     updateSyncIndicator();
     if (immediate) {
@@ -932,10 +1251,11 @@
       return pushServer();
     }
     if (SYNC.pushTimer) clearTimeout(SYNC.pushTimer);
+    const delay = getStorageConfig().mode === 'php' ? 350 : 600;
     SYNC.pushTimer = setTimeout(() => {
       SYNC.pushTimer = null;
       pushServer();
-    }, 350);
+    }, delay);
     return Promise.resolve({ ok: true, queued: true });
   }
 
@@ -978,10 +1298,68 @@
   }
 
   async function fetchRemoteState(localTs, force = false) {
-    // 1) Kiểm tra meta siêu nhẹ (~100 byte) khi polling định kỳ
+    const cfg = getStorageConfig();
+    if (!isStorageConfigured(cfg)) {
+      SYNC.notConfigured = true;
+      throw new Error('NOT_CONFIGURED');
+    }
+
+    if (cfg.mode === 'gas') {
+      if (!force) {
+        const metaRes = await fetchWithTimeout(buildGasUrl(cfg, { action: 'meta', _t: Date.now() }), { method: 'GET', redirect: 'follow' }, 12000);
+        const meta = await readJsonResponse(metaRes, 'gas');
+        if (!metaRes.ok || !meta?.ok) throw new Error(meta?.error || `Lỗi kiểm tra Google Drive (HTTP ${metaRes.status})`);
+        if (meta.empty) return { source: 'gas', empty: true, updatedAt: 0, data: null };
+        const srvTs = +meta.updatedAt || 0;
+        const srvReplaceAt = +meta.replaceAt || 0;
+        SYNC.lastServerUpdatedAt = srvTs;
+        if (localTs > 0 && srvTs <= localTs && srvReplaceAt <= (+S.replaceAt || 0)) {
+          return { source: 'gas', empty: false, unchanged: true, updatedAt: srvTs, data: null };
+        }
+      }
+      const res = await fetchWithTimeout(buildGasUrl(cfg, { action: 'get', _t: Date.now() }), { method: 'GET', redirect: 'follow' }, 20000);
+      const data = await readJsonResponse(res, 'gas');
+      if (!res.ok || data?.ok === false) throw new Error(data?.error || `Lỗi tải dữ liệu Google Drive (HTTP ${res.status})`);
+      if (data?.empty) return { source: 'gas', empty: true, updatedAt: 0, data: null };
+      if (!valid(data)) throw new Error('Dữ liệu trên Google Drive không đúng định dạng KPI');
+      const srvTs = +data.updatedAt || 0;
+      SYNC.lastServerUpdatedAt = srvTs;
+      return { source: 'gas', empty: false, updatedAt: srvTs, data };
+    }
+
+    if (cfg.mode === 'firebase') {
+      if (!force) {
+        const metaRes = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_meta'), { method: 'GET', cache: 'no-store' }, 10000);
+        const meta = await readJsonResponse(metaRes, 'firebase');
+        if (!metaRes.ok) throw new Error(meta?.error || `Lỗi kiểm tra Firebase (HTTP ${metaRes.status})`);
+        if (!meta || !meta.updatedAt) return { source: 'firebase', empty: true, updatedAt: 0, data: null };
+        const srvTs = +meta.updatedAt || 0;
+        const srvReplaceAt = +meta.replaceAt || 0;
+        SYNC.lastServerUpdatedAt = srvTs;
+        if (localTs > 0 && srvTs <= localTs && srvReplaceAt <= (+S.replaceAt || 0)) {
+          return { source: 'firebase', empty: false, unchanged: true, updatedAt: srvTs, data: null };
+        }
+      }
+      const res = await fetchWithTimeout(buildFirebaseUrl(cfg, 'kpi_store'), {
+        method: 'GET',
+        headers: { 'X-Firebase-ETag': 'true' },
+        cache: 'no-store'
+      }, 15000);
+      SYNC.lastFirebaseEtag = res.headers?.get?.('ETag') || '';
+      const raw = await readJsonResponse(res, 'firebase');
+      if (!res.ok) throw new Error(raw?.error || `Lỗi tải dữ liệu Firebase (HTTP ${res.status})`);
+      if (!raw) return { source: 'firebase', empty: true, updatedAt: 0, data: null };
+      const data = unwrapFirebaseState(raw);
+      if (!data) throw new Error('Dữ liệu trên Firebase không đúng định dạng KPI');
+      const srvTs = +data.updatedAt || +(raw?.updatedAt) || 0;
+      SYNC.lastServerUpdatedAt = srvTs;
+      return { source: 'firebase', empty: false, updatedAt: srvTs, data };
+    }
+
+    // Chế độ PHP nội bộ (api.php)
     if (!force) {
       const metaRes = await fetchWithTimeout(apiUrl('meta=1&_t=' + Date.now()), { cache: 'no-store' }, 8000);
-      const meta = await readJsonResponse(metaRes);
+      const meta = await readJsonResponse(metaRes, 'php');
       if (!metaRes.ok || !meta?.ok) {
         throw new Error(meta?.error || `Lỗi kiểm tra máy chủ (HTTP ${metaRes.status})`);
       }
@@ -997,9 +1375,8 @@
       }
     }
 
-    // 2) Tải toàn bộ dữ liệu từ máy chủ PHP (data/kpi_store.json)
     const res = await fetchWithTimeout(apiUrl('_t=' + Date.now()), { cache: 'no-store' }, 12000);
-    const data = await readJsonResponse(res);
+    const data = await readJsonResponse(res, 'php');
     if (!res.ok) {
       throw new Error(data?.error || `Lỗi tải dữ liệu từ máy chủ (HTTP ${res.status})`);
     }
@@ -1015,10 +1392,34 @@
     return { source: 'php', empty: false, updatedAt: srvTs, data };
   }
 
-  // Tải dữ liệu mới từ Máy chủ PHP về máy – LUÔN hợp nhất (merge) an toàn để không bao giờ xóa nhầm KPI trên máy
+  // Tải dữ liệu mới từ Cloud/Server về máy – LUÔN hợp nhất (merge) an toàn để không bao giờ xóa nhầm KPI trên máy
   async function syncFromServer({ force = false } = {}) {
     try {
       if (SYNC.pushing) return true; // Đang đẩy dữ liệu mới lên thì không kéo bản cũ về đè
+      const cfg = getStorageConfig();
+      if (!isStorageConfigured(cfg)) {
+        SYNC.notConfigured = true;
+        SYNC.ok = false;
+        SYNC.status = 'not_configured';
+        SYNC.lastError = formatSyncErrorMessage({ message: 'NOT_CONFIGURED' }, cfg);
+        // Nếu trình duyệt hoàn toàn trắng và chưa cấu hình Cloud, vẫn nạp danh sách tài khoản khởi tạo từ data/default_store.json để đăng nhập được
+        if (!hasRealLocalData(S)) {
+          const df = await fetchStaticDefaultStore();
+          if (df) {
+            const seeded = applyUiPrefs(normalize(df));
+            seeded.updatedAt = +df.updatedAt || 1;
+            S = seeded;
+            try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
+            computeRollups();
+            updateBadge();
+            updateUserWidget();
+            if (isLoggedIn) render();
+          }
+        }
+        updateSyncIndicator();
+        return false;
+      }
+
       if (isDirty() && isLoggedIn && !force) {
         const pr = await pushServer();
         return Boolean(pr?.ok);
@@ -1026,21 +1427,22 @@
 
       const localTs = +S.updatedAt || 0;
       const remote = await fetchRemoteState(localTs, force);
+      SYNC.notConfigured = false;
       SYNC.ok = true;
       SYNC.lastError = '';
       SYNC.lastSyncAt = Date.now();
 
-      // Trường hợp máy chủ PHP mới bật lần đầu chưa có file data/kpi_store.json
+      // Trường hợp kho lưu trữ Cloud mới tạo lần đầu còn rỗng
       if (remote.empty) {
         if (hasRealLocalData(S)) {
-          // Giữ nguyên dữ liệu thật trên máy (KHÔNG ghi đè bằng default_store.json) và đánh dấu đẩy lên khởi tạo Server
+          // Giữ nguyên dữ liệu thật trên máy (KHÔNG ghi đè bằng default_store.json) và đánh dấu đẩy lên khởi tạo Cloud
           setDirty(true);
           SYNC.status = 'dirty';
           updateSyncIndicator();
           if (isLoggedIn) pushServer();
           return true;
         }
-        // Trình duyệt hoàn toàn trắng & Server rỗng → nạp dữ liệu khởi tạo ban đầu từ data/default_store.json
+        // Trình duyệt hoàn toàn trắng & Cloud rỗng → nạp dữ liệu khởi tạo ban đầu từ data/default_store.json
         const df = await fetchStaticDefaultStore();
         if (df) {
           const seeded = applyUiPrefs(normalize(df));
@@ -1120,11 +1522,14 @@
       }
       return true;
     } catch (e) {
+      const cfg = getStorageConfig();
+      const isNotCfg = e.message === 'NOT_CONFIGURED';
       const isPhpOff = e.message === 'PHP_DISABLED';
+      if (isNotCfg) SYNC.notConfigured = true;
       if (isPhpOff) SYNC.phpDisabled = true;
       SYNC.ok = false;
-      SYNC.status = isPhpOff ? 'php_disabled' : 'error';
-      SYNC.lastError = formatSyncErrorMessage(e);
+      SYNC.status = isNotCfg ? 'not_configured' : (isPhpOff ? 'php_disabled' : 'error');
+      SYNC.lastError = formatSyncErrorMessage(e, cfg);
       updateSyncIndicator();
       console.warn('[KPI sync]', SYNC.lastError);
       return false;
@@ -6652,12 +7057,14 @@
       pushServer();
     }
   });
-  // Định kỳ kiểm tra cập nhật mới từ Server PHP bằng meta siêu nhẹ (45 giây/lần khi tab hiển thị)
-  setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, 45000);
+  // Định kỳ kiểm tra cập nhật mới bằng meta siêu nhẹ (120s với Google Apps Script để tiết kiệm quota, 45s với Firebase/PHP)
+  const pollIntervalMs = getStorageConfig().mode === 'gas' ? 120000 : 45000;
+  setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, pollIntervalMs);
   window.addEventListener('focus', () => {
     checkSessionTimeout();
     const now = Date.now();
-    if (now - (SYNC.lastFocusSyncAt || 0) >= 20000) {
+    const minGap = getStorageConfig().mode === 'gas' ? 60000 : 20000;
+    if (now - (SYNC.lastFocusSyncAt || 0) >= minGap) {
       SYNC.lastFocusSyncAt = now;
       syncFromServer();
     }
