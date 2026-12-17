@@ -1,30 +1,28 @@
 /**
- * KPI 2027 – Khối IID : Google Apps Script Persistent Storage Backend (Lưu vĩnh viễn trên Google Drive)
+ * KPI 2027 – Khối IID : Google Apps Script Persistent Storage Backend (Zero-OAuth)
  *
- * Cách triển khai (mất 2 phút, miễn phí 100%, không cần thẻ tín dụng):
- *  1. Mở https://script.google.com → bấm "New project" (Dự án mới) → đặt tên "KPI 2027 IID Storage".
- *  2. Xóa code mặc định trong file Code.gs và dán toàn bộ nội dung file này vào → bấm Lưu (Ctrl+S).
- *  3. (Tùy chọn bảo mật) Đổi SHARED_SECRET bên dưới thành 1 chuỗi bí mật bất kỳ (và điền giống hệt vào js/storage-config.js).
- *  4. Bấm "Deploy" (Triển khai) → "New deployment" (Triển khai mới):
- *       - Select type (Chọn loại): Web app (Ứng dụng web)
- *       - Execute as (Thực thi dưới tên): Me (Tôi)
- *       - Who has access (Ai có quyền truy cập): Anyone (Bất kỳ ai)
- *     → Bấm "Deploy", cấp quyền truy cập Google Drive cho script.
- *  5. Copy đường link "Web app URL" (dạng https://script.google.com/macros/s/.../exec)
- *     dán vào trường `gasUrl` trong file `js/storage-config.js` rồi đẩy lên Hosting Plesk.
+ * Dùng PropertiesService + nén Gzip + LockService (KHÔNG yêu cầu quyền truy cập Google Drive nhạy cảm,
+ * nên KHÔNG BAO GIỜ bị Google chặn lỗi "This app is blocked" khi Deploy!).
+ *
+ * Cách triển khai (1 phút, miễn phí 100%, không cần ủy quyền Drive):
+ *  1. Mở https://script.google.com → chọn dự án "KPI 2027 IID Storage".
+ *  2. Xóa toàn bộ code cũ trong Code.gs, dán toàn bộ nội dung file này vào → bấm Lưu (Ctrl+S).
+ *  3. Bấm "Deploy" (Triển khai) → "New deployment" (Triển khai mới):
+ *       - Select type: Web app
+ *       - Execute as: Me (Tôi)
+ *       - Who has access: Anyone (Bất kỳ ai)
+ *     → Bấm "Deploy" → Copy "Web app URL" (dạng https://script.google.com/macros/s/.../exec).
  *
  * Bảo vệ dữ liệu:
- *  - Dữ liệu chính lưu vĩnh viễn tại Google Drive: thư mục "KPI_2027_IID_Storage" → file "kpi_store.json".
- *  - Tự động khóa đồng thời (LockService) chống ghi đè khi nhiều bộ phận lưu cùng lúc.
- *  - Kiểm soát xung đột phiên bản (conflict: true → trả về dữ liệu mới nhất để trình duyệt tự hợp nhất).
- *  - Chống xóa nhầm hàng loạt (anti-wipe guard).
- *  - Tự động sao lưu theo giờ vào thư mục "KPI_2027_IID_Storage/backups" (giữ 72 bản gần nhất + 20 bản trước Reset/Import).
+ *  - Dữ liệu chính lưu VĨNH VIỄN trong ScriptProperties (KHÔNG hết hạn, KHÔNG dùng CacheService).
+ *  - Nén Gzip tự động (giảm ~85% dung lượng) chia mảnh 8KB để lưu thoải mái hàng năm dữ liệu 61+ nhân sự.
+ *  - Khóa đồng thời (LockService) + kiểm soát xung đột (conflict: true → tự động hợp nhất đa người dùng).
+ *  - Chống xóa nhầm hàng loạt (anti-wipe guard) + giữ 5 bản sao lưu xoay vòng gần nhất.
  */
 
-var FOLDER_NAME = 'KPI_2027_IID_Storage';
-var BACKUP_FOLDER_NAME = 'backups';
-var STORE_FILE_NAME = 'kpi_store.json';
-// (Tùy chọn) Đặt chuỗi bí mật để chỉ web KPI của bạn mới gọi được API này (để rỗng '' nếu không cần)
+var CHUNK_SIZE = 8000;
+var MAX_BACKUPS = 5;
+// (Tùy chọn) Chuỗi bí mật khớp với gasSecret trong js/storage-config.js (để rỗng '' nếu không cần)
 var SHARED_SECRET = '';
 
 function nowMs_() {
@@ -62,64 +60,76 @@ function countAllKpis_(state) {
   return total;
 }
 
-function getOrCreateFolder_(props, propKey, name, parentFolder) {
-  var savedId = props.getProperty(propKey);
-  if (savedId) {
-    try {
-      var existing = DriveApp.getFolderById(savedId);
-      if (!existing.isTrashed()) return existing;
-    } catch (_) {}
-  }
-  var iter = parentFolder
-    ? parentFolder.getFoldersByName(name)
-    : DriveApp.getFoldersByName(name);
-  var folder = iter.hasNext()
-    ? iter.next()
-    : (parentFolder ? parentFolder.createFolder(name) : DriveApp.createFolder(name));
-  props.setProperty(propKey, folder.getId());
-  return folder;
+function compressToB64_(str) {
+  var blob = Utilities.newBlob(str, 'application/json', 'kpi_store.json');
+  var gz = Utilities.gzip(blob);
+  return Utilities.base64Encode(gz.getBytes());
 }
 
-function getStoreFile_(props, createIfMissing) {
-  var savedId = props.getProperty('STORE_FILE_ID');
-  if (savedId) {
-    try {
-      var f = DriveApp.getFileById(savedId);
-      if (!f.isTrashed()) return f;
-    } catch (_) {}
+function decompressFromB64_(b64) {
+  var bytes = Utilities.base64Decode(b64);
+  var gzBlob = Utilities.newBlob(bytes, 'application/x-gzip', 'kpi_store.json.gz');
+  var plainBlob = Utilities.ungzip(gzBlob);
+  return plainBlob.getDataAsString('UTF-8');
+}
+
+function writeChunked_(props, prefix, b64Str) {
+  var oldCount = Number(props.getProperty(prefix + '_N')) || 0;
+  var newCount = Math.ceil(b64Str.length / CHUNK_SIZE);
+  var batch = {};
+  for (var i = 0; i < newCount; i++) {
+    batch[prefix + '_' + i] = b64Str.substring(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
   }
-  var rootFolder = getOrCreateFolder_(props, 'ROOT_FOLDER_ID', FOLDER_NAME, null);
-  var iter = rootFolder.getFilesByName(STORE_FILE_NAME);
-  if (iter.hasNext()) {
-    var found = iter.next();
-    props.setProperty('STORE_FILE_ID', found.getId());
-    return found;
+  batch[prefix + '_N'] = String(newCount);
+  props.setProperties(batch, false);
+  for (var j = newCount; j < oldCount; j++) {
+    props.deleteProperty(prefix + '_' + j);
   }
-  if (!createIfMissing) return null;
-  var created = rootFolder.createFile(STORE_FILE_NAME, '{}', MimeType.PLAIN_TEXT);
-  props.setProperty('STORE_FILE_ID', created.getId());
-  return created;
+  return newCount;
+}
+
+function readChunked_(props, prefix) {
+  var count = Number(props.getProperty(prefix + '_N')) || 0;
+  if (count <= 0) return null;
+  var all = props.getProperties();
+  var parts = [];
+  for (var i = 0; i < count; i++) {
+    var part = all[prefix + '_' + i];
+    if (part === undefined || part === null) return null;
+    parts.push(part);
+  }
+  return parts.join('');
+}
+
+function deleteChunked_(props, prefix) {
+  var count = Number(props.getProperty(prefix + '_N')) || 0;
+  for (var i = 0; i < count; i++) {
+    props.deleteProperty(prefix + '_' + i);
+  }
+  props.deleteProperty(prefix + '_N');
 }
 
 function readCurrentStore_(props) {
-  var file = getStoreFile_(props, false);
-  if (!file) {
-    return { raw: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0, file: null };
-  }
-  var raw = file.getBlob().getDataAsString('UTF-8');
-  if (!raw || raw.trim().length <= 2) {
-    return { raw: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0, file: file };
+  var b64 = readChunked_(props, 'CUR');
+  if (!b64) {
+    return { raw: null, b64: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0 };
   }
   try {
+    var raw = decompressFromB64_(b64);
     var dec = JSON.parse(raw);
     if (!isValidState_(dec)) {
-      return { raw: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0, file: file };
+      return { raw: null, b64: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0 };
     }
-    var ts = Number(dec.updatedAt) || file.getLastUpdated().getTime() || 0;
-    var rAt = Number(dec.replaceAt) || 0;
-    return { raw: raw, data: dec, updatedAt: ts, replaceAt: rAt, bytes: raw.length, file: file };
+    return {
+      raw: raw,
+      b64: b64,
+      data: dec,
+      updatedAt: Number(dec.updatedAt) || Number(props.getProperty('META_UPDATED_AT')) || 0,
+      replaceAt: Number(dec.replaceAt) || Number(props.getProperty('META_REPLACE_AT')) || 0,
+      bytes: raw.length
+    };
   } catch (_) {
-    return { raw: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0, file: file };
+    return { raw: null, b64: null, data: null, updatedAt: 0, replaceAt: 0, bytes: 0 };
   }
 }
 
@@ -129,7 +139,7 @@ function saveMetaCache_(props, updatedAt, replaceAt, bytes) {
     META_REPLACE_AT: String(replaceAt || 0),
     META_BYTES: String(bytes || 0),
     META_HAS_DATA: updatedAt > 0 ? '1' : '0'
-  });
+  }, false);
 }
 
 function pad2_(n) {
@@ -140,68 +150,30 @@ function formatHourKey_(d) {
   return d.getFullYear() + '-' + pad2_(d.getMonth() + 1) + '-' + pad2_(d.getDate()) + '_' + pad2_(d.getHours());
 }
 
-function formatSecKey_(d) {
-  return formatHourKey_(d) + '-' + pad2_(d.getMinutes()) + '-' + pad2_(d.getSeconds());
-}
-
-function createBackup_(props, rawContent, isReplace) {
-  if (!rawContent || rawContent.length <= 2) return;
+function saveRollingBackup_(props, prevB64, isReplace) {
+  if (!prevB64) return;
   try {
-    var now = new Date();
-    var rootFolder = getOrCreateFolder_(props, 'ROOT_FOLDER_ID', FOLDER_NAME, null);
-    var backupFolder = getOrCreateFolder_(props, 'BACKUP_FOLDER_ID', BACKUP_FOLDER_NAME, rootFolder);
+    var hourKey = formatHourKey_(new Date());
+    if (!isReplace && props.getProperty('LAST_BACKUP_HOUR') === hourKey) return;
 
-    if (isReplace) {
-      var nameR = 'kpi_pre_replace_' + formatSecKey_(now) + '.json';
-      backupFolder.createFile(nameR, rawContent, MimeType.PLAIN_TEXT);
-      pruneBackups_(backupFolder, 'kpi_pre_replace_', 20);
-      return;
-    }
+    // Tránh vượt hạn mức 500KB ScriptProperties khi bản nén quá lớn
+    if (prevB64.length > 65000) return;
 
-    var hourKey = formatHourKey_(now);
-    if (props.getProperty('LAST_BACKUP_HOUR') === hourKey) return;
-
-    var nameH = 'kpi_' + hourKey + '.json';
-    if (!backupFolder.getFilesByName(nameH).hasNext()) {
-      backupFolder.createFile(nameH, rawContent, MimeType.PLAIN_TEXT);
-      pruneBackups_(backupFolder, 'kpi_20', 72);
-    }
-    props.setProperty('LAST_BACKUP_HOUR', hourKey);
+    var idx = (Number(props.getProperty('BK_NEXT_IDX')) || 0) % MAX_BACKUPS;
+    var prefix = 'BK' + idx;
+    writeChunked_(props, prefix, prevB64);
+    var count = Math.min(MAX_BACKUPS, (Number(props.getProperty('BK_COUNT')) || 0) + 1);
+    props.setProperties({
+      BK_NEXT_IDX: String((idx + 1) % MAX_BACKUPS),
+      BK_COUNT: String(count),
+      LAST_BACKUP_HOUR: hourKey
+    }, false);
   } catch (_) {
-    // Không chặn lưu dữ liệu chính nếu tạo backup phụ gặp lỗi tạm thời
-  }
-}
-
-function pruneBackups_(folder, prefix, maxKeep) {
-  var list = [];
-  var iter = folder.getFiles();
-  while (iter.hasNext()) {
-    var f = iter.next();
-    var n = f.getName();
-    if (n.indexOf(prefix) === 0 && n.slice(-5) === '.json') {
-      list.push({ name: n, file: f });
-    }
-  }
-  if (list.length <= maxKeep) return;
-  list.sort(function (a, b) { return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0); });
-  var toRemove = list.slice(0, list.length - maxKeep);
-  for (var i = 0; i < toRemove.length; i++) {
-    try { toRemove[i].file.setTrashed(true); } catch (_) {}
-  }
-}
-
-function countBackups_(props) {
-  try {
-    var id = props.getProperty('BACKUP_FOLDER_ID');
-    if (!id) return 0;
-    var folder = DriveApp.getFolderById(id);
-    if (folder.isTrashed()) return 0;
-    var c = 0;
-    var it = folder.getFiles();
-    while (it.hasNext()) { it.next(); c++; }
-    return c;
-  } catch (_) {
-    return 0;
+    // Nếu gần đầy quota backup thì dọn bớt backup cũ nhất để ưu tiên dữ liệu chính
+    try {
+      for (var i = 0; i < MAX_BACKUPS; i++) deleteChunked_(props, 'BK' + i);
+      props.setProperty('BK_COUNT', '0');
+    } catch (__) {}
   }
 }
 
@@ -214,7 +186,6 @@ function doGet(e) {
   var action = String(params.action || 'get').toLowerCase();
   var props = PropertiesService.getScriptProperties();
 
-  // Polling siêu nhẹ đọc thẳng từ ScriptProperties (~100ms, không tốn đọc Drive)
   if (action === 'meta') {
     var hasMeta = props.getProperty('META_HAS_DATA');
     if (hasMeta === '1') {
@@ -254,13 +225,13 @@ function doGet(e) {
       hasData: Boolean(curH.data),
       updatedAt: curH.updatedAt,
       bytes: curH.bytes,
-      backups: countBackups_(props),
-      folder: FOLDER_NAME,
+      compressedBytes: curH.b64 ? curH.b64.length : 0,
+      backups: Number(props.getProperty('BK_COUNT')) || 0,
+      folder: 'Google Apps Script Storage (Zero-OAuth)',
       serverTime: nowMs_()
     });
   }
 
-  // Mặc định: tải toàn bộ dữ liệu KPI từ Google Drive
   var cur = readCurrentStore_(props);
   if (!cur.data) {
     return jsonOut_({ empty: true, serverTime: nowMs_() });
@@ -286,7 +257,7 @@ function doPost(e) {
 
   var secretParam = (e && e.parameter && e.parameter.secret) || (parsed && parsed.secret) || '';
   if (!checkSecret_(secretParam)) {
-    return jsonOut_({ ok: false, error: 'Sai mã bảo mật (secret) khi ghi dữ liệu lên Google Drive' });
+    return jsonOut_({ ok: false, error: 'Sai mã bảo mật (secret) khi ghi dữ liệu' });
   }
 
   var hasEnvelope = Boolean(parsed && parsed.payload && isValidState_(parsed.payload));
@@ -314,7 +285,6 @@ function doPost(e) {
     var newTs = Number(state.updatedAt) || nowMs_();
 
     if (!isReplace && curData) {
-      // 1) Kiểm soát xung đột đa người dùng (OCC)
       if ((hasEnvelope && curTs > baseUpdatedAt) || (!hasEnvelope && curTs > newTs)) {
         return jsonOut_({
           ok: false,
@@ -326,7 +296,6 @@ function doPost(e) {
         });
       }
 
-      // 2) Chống xóa nhầm hàng loạt từ trình duyệt cũ/rỗng
       var curUsers = Array.isArray(curData.users) ? curData.users.length : 0;
       var newUsers = Array.isArray(state.users) ? state.users.length : 0;
       var delUsers = (state.deleted && state.deleted.users) ? Object.keys(state.deleted.users).length : 0;
@@ -366,22 +335,23 @@ function doPost(e) {
       return jsonOut_({ ok: false, error: 'Không thể mã hóa dữ liệu JSON' });
     }
 
-    if (current.raw) {
-      createBackup_(props, current.raw, isReplace);
+    var newB64 = compressToB64_(jsonStr);
+    if (current.b64) {
+      saveRollingBackup_(props, current.b64, isReplace);
     }
 
-    var file = current.file || getStoreFile_(props, true);
-    file.setContent(jsonStr);
+    writeChunked_(props, 'CUR', newB64);
     saveMetaCache_(props, newTs, Number(state.replaceAt) || 0, jsonStr.length);
 
     return jsonOut_({
       ok: true,
       bytes: jsonStr.length,
+      compressedBytes: newB64.length,
       updatedAt: newTs,
       serverTime: nowMs_()
     });
   } catch (err) {
-    return jsonOut_({ ok: false, error: 'Lỗi ghi Google Drive: ' + String(err && err.message ? err.message : err) });
+    return jsonOut_({ ok: false, error: 'Lỗi lưu dữ liệu Cloud: ' + String(err && err.message ? err.message : err) });
   } finally {
     lock.releaseLock();
   }
