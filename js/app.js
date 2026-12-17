@@ -16,6 +16,7 @@
   'use strict';
 
   const STORE = 'kpi2027_iid_v5';
+  const STORE_BACKUP = 'kpi2027_iid_v5_backup';
   const ADMIN_ORIGIN_KEY = 'kpi2027_admin_origin';
   const AUTH_SESSION_KEY = 'kpi2027_auth_session_v1';
   const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // Tự động hết hạn phiên sau 30 phút không hoạt động
@@ -406,10 +407,12 @@
     return out;
   }
 
-  function mergeStates(remoteRaw, localRaw) {
+  function mergeStates(remoteRaw, localRaw, preferLocalOverride = null) {
     const r = normalize(JSON.parse(JSON.stringify(remoteRaw)));
     const l = normalize(JSON.parse(JSON.stringify(localRaw)));
-    const preferLocalOnTie = (+l.updatedAt || 0) >= (+r.updatedAt || 0);
+    const preferLocalOnTie = preferLocalOverride === null
+      ? ((+l.updatedAt || 0) >= (+r.updatedAt || 0))
+      : Boolean(preferLocalOverride);
     const deleted = mergeDeletedMaps(r.deleted, l.deleted);
 
     const iid = mergeKpiList(r.iid, l.iid, deleted.kpis, preferLocalOnTie);
@@ -600,29 +603,183 @@
       currentMonth: l.currentMonth,
       selectedMonths: l.selectedMonths,
       currentUserId: l.currentUserId,
+      replaceAt: Math.max(+l.replaceAt || 0, +r.replaceAt || 0),
       updatedAt: Math.max(+l.updatedAt || 0, +r.updatedAt || 0)
     });
     return applyUiPrefs(merged);
   }
 
-  /* ---------- Đồng bộ dữ liệu Đa thiết bị (api.php + Cloud Sync tức thời + Hợp nhất trước khi ghi) ----------
-     - Cơ chế an toàn đa người dùng:
-       + save(true) → Lưu ngay localStorage, đánh dấu dirty, sau đó tải bản mới nhất từ Server/Cloud, HỢP NHẤT (merge) theo từng KPI/nhân sự rồi mới đẩy lên.
-       + syncFromServer() → Chỉ tải dữ liệu mới hơn từ Server/Cloud về máy (nếu máy đang có thay đổi chưa đồng bộ thì hợp nhất thay vì ghi đè). */
+  /* ---------- Đồng bộ dữ liệu bền vững trực tiếp với Máy chủ PHP (api.php) ----------
+     - Lưu trữ vĩnh viễn tại data/kpi_store.json + sao lưu xoay vòng theo giờ trên server (KHÔNG dùng dịch vụ tạm như ntfy.sh).
+     - Kiểm soát xung đột đa người dùng (HTTP 409 Conflict → tự động merge theo từng KPI/nhân sự rồi ghi lại, không mất dữ liệu).
+     - Không bao giờ ghi đè mù quáng localStorage khi tải từ server: luôn hợp nhất (merge) trừ khi Admin chủ động Reset/Import. */
   const SYNC = {
-    ok: null, lastError: '', warned: false, pushing: null, pending: false,
-    phpDisabled: false, dirty: isDirty(), replacePending: false,
-    lastNtfyId: '', backoffUntil: 0, pushTimer: null, retryTimer: null, lastFocusSyncAt: 0
+    ok: null,
+    status: 'idle', // 'idle' | 'syncing' | 'synced' | 'dirty' | 'php_disabled' | 'error'
+    lastError: '',
+    warned: false,
+    pushing: null,
+    pending: false,
+    phpDisabled: false,
+    dirty: isDirty(),
+    replacePending: false,
+    lastServerUpdatedAt: 0,
+    lastSyncAt: 0,
+    pushTimer: null,
+    retryTimer: null,
+    lastFocusSyncAt: 0
   };
-  const CLOUD_KV_BASE = 'https://keyvalue.immanuel.co/api/KeyVal';
-  const CLOUD_APP_KEY = 'tenten_kpi27_iid_prod_v3';
-  const CLOUD_NTFY_TOPIC = 'tenten_kpi2027_iid_blob_v3';
 
   function apiUrl(qs = '') {
     return 'api.php' + (qs ? '?' + qs : '');
   }
 
-  async function fetchWithTimeout(url, opts = {}, timeoutMs = 10000) {
+  function saveLocalBackupSnapshot(stateObj) {
+    if (!stateObj || !valid(stateObj)) return;
+    try {
+      localStorage.setItem(STORE_BACKUP, JSON.stringify({
+        savedAt: Date.now(),
+        state: stateObj
+      }));
+    } catch (_) {}
+  }
+
+  function hasRealLocalData(d = S) {
+    if (!d || !valid(d)) return false;
+    if (+d.updatedAt > 0) return true;
+    const deptKpis = (d.depts || []).reduce((acc, x) => acc + ((x.kpis || []).length), 0);
+    const empKpis = (d.emps || []).reduce((acc, x) => acc + ((x.kpis || []).length), 0);
+    return (d.users || []).length > 1 || deptKpis > 0 || empKpis > 0;
+  }
+
+  function canonicalDataSignature(d) {
+    if (!d || !valid(d)) return '';
+    try {
+      return JSON.stringify({
+        iid: d.iid || [],
+        depts: d.depts || [],
+        emps: d.emps || [],
+        users: d.users || [],
+        reviews: d.reviews || {},
+        reviews360: d.reviews360 || {},
+        deleted: d.deleted || {}
+      });
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function formatSyncTime(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function updateSyncIndicator() {
+    const btn = $('#btn-sync-status');
+    if (!btn) return;
+    btn.classList.remove('is-synced', 'is-syncing', 'is-dirty', 'is-error');
+    const dot = btn.querySelector('.sync-dot');
+    const lbl = btn.querySelector('.sync-label');
+    if (SYNC.pushing || SYNC.status === 'syncing') {
+      btn.classList.add('is-syncing');
+      if (lbl) lbl.textContent = 'Đang đồng bộ...';
+      btn.title = 'Đang đồng bộ dữ liệu với máy chủ (api.php)...';
+    } else if (SYNC.phpDisabled || SYNC.status === 'php_disabled') {
+      btn.classList.add('is-error');
+      if (lbl) lbl.textContent = 'Chưa bật PHP!';
+      btn.title = 'Hosting chưa bật PHP (api.php chưa chạy). Bấm để xem hướng dẫn khắc phục và sao lưu!';
+    } else if (SYNC.status === 'error' || (SYNC.ok === false && SYNC.lastError)) {
+      btn.classList.add('is-error');
+      if (lbl) lbl.textContent = 'Lỗi lưu Server';
+      btn.title = `Lỗi đồng bộ: ${SYNC.lastError}. Bấm để thử lại hoặc xem chi tiết.`;
+    } else if (isDirty() || SYNC.status === 'dirty') {
+      btn.classList.add('is-dirty');
+      if (lbl) lbl.textContent = 'Chưa đồng bộ';
+      btn.title = 'Có thay đổi trên máy chưa gửi xong lên Server. Bấm để đồng bộ ngay.';
+    } else if (SYNC.ok === true || SYNC.status === 'synced') {
+      btn.classList.add('is-synced');
+      if (lbl) lbl.textContent = 'Đã lưu Server';
+      btn.title = `Dữ liệu đã lưu vĩnh viễn trên Server (api.php)${SYNC.lastSyncAt ? ' lúc ' + formatSyncTime(SYNC.lastSyncAt) : ''}. Bấm để đồng bộ lại ngay.`;
+    } else {
+      if (lbl) lbl.textContent = 'Kiểm tra Server';
+      btn.title = 'Bấm để đồng bộ dữ liệu với máy chủ (api.php)';
+    }
+    if (dot) dot.setAttribute('aria-hidden', 'true');
+  }
+
+  async function checkServerHealth() {
+    try {
+      const res = await fetchWithTimeout(apiUrl('health=1&_t=' + Date.now()), { cache: 'no-store' }, 8000);
+      const data = await readJsonResponse(res);
+      if (res.ok && data?.ok) {
+        SYNC.phpDisabled = false;
+        return { ok: true, ...data };
+      }
+      return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    } catch (e) {
+      return { ok: false, phpDisabled: e.message === 'PHP_DISABLED', error: e.message || 'Không kết nối được api.php' };
+    }
+  }
+
+  async function openSyncStatusModal() {
+    const health = await checkServerHealth();
+    const statusBanner = health.ok
+      ? (health.writable
+        ? `<div class="sync-diag-box ok"><b>✅ Máy chủ PHP đang hoạt động ổn định</b><div class="small">PHP ${esc(health.php || '')} · Dữ liệu lưu vĩnh viễn tại <code>data/kpi_store.json</code> (${fmt(Math.round((health.bytes || 0) / 1024), 1)} KB) · Đang có <b>${health.backups || 0}</b> bản sao lưu tự động trên server.</div></div>`
+        : `<div class="sync-diag-box err"><b>⚠️ PHP đã bật nhưng thư mục <code>data/</code> chưa có quyền ghi!</b><div class="small">Hãy vào Plesk / cPanel → File Manager → đặt quyền (Permissions) cho thư mục <code>data</code> là <b>775</b> hoặc <b>755</b> (chủ sở hữu web server có quyền Write).</div></div>`)
+      : `<div class="sync-diag-box err">
+          <b>🔴 Hosting chưa chạy được <code>api.php</code> (${health.phpDisabled ? 'PHP đang bị tắt' : esc(health.error)})</b>
+          <div class="small" style="margin-top:6px;line-height:1.6">
+            Dữ liệu KPI hiện <b>chỉ nằm tạm trong trình duyệt này</b> và chưa thể lưu chung cho các bộ phận.<br>
+            <b>Cách khắc phục (1 phút):</b><br>
+            1. Đăng nhập <b>Plesk / cPanel</b> của tên miền này.<br>
+            2. Vào <b>Hosting Settings / PHP Settings</b> → tích chọn <b>Bật PHP (PHP 7.4 / 8.x)</b> → bấm <b>OK / Apply</b>.<br>
+            3. Đảm bảo thư mục <code>data/</code> có quyền ghi (<code>775</code>).<br>
+            4. Quay lại trang này và bấm <b>"🔄 Đồng bộ ngay"</b> bên dưới — toàn bộ dữ liệu trên máy bạn sẽ tự động lưu lên máy chủ.
+          </div>
+        </div>`;
+
+    const lastSyncTxt = SYNC.lastSyncAt ? formatSyncTime(SYNC.lastSyncAt) : 'Chưa đồng bộ trong phiên này';
+    const localUpdatedTxt = S.updatedAt ? new Date(S.updatedAt).toLocaleString('vi-VN') : 'Chưa có';
+    const pendingTxt = isDirty() ? '<b style="color:var(--orange)">Có thay đổi chưa đẩy lên Server</b>' : '<b style="color:var(--green)">Tất cả thay đổi đã gửi xong</b>';
+
+    openModal('☁ Trạng thái lưu trữ & Đồng bộ Server', `
+      <div class="field full">${statusBanner}</div>
+      <div class="field full">
+        <div class="sync-diag-meta">
+          <div><span class="muted small">Lần đồng bộ gần nhất:</span> <b>${esc(lastSyncTxt)}</b></div>
+          <div><span class="muted small">Mốc dữ liệu hiện tại:</span> <b>${esc(localUpdatedTxt)}</b></div>
+          <div><span class="muted small">Trạng thái thay đổi cục bộ:</span> ${pendingTxt}</div>
+          ${SYNC.lastError ? `<div><span class="muted small">Thông báo lỗi gần nhất:</span> <b style="color:var(--red)">${esc(SYNC.lastError)}</b></div>` : ''}
+        </div>
+      </div>
+      <div class="field full">
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn sm" id="btn-modal-sync-now">🔄 Đồng bộ ngay với Server</button>
+          <button type="button" class="btn sm ghost" id="btn-modal-export-backup">⇩ Xuất JSON sao lưu ngay</button>
+        </div>
+      </div>
+    `, () => true, f => {
+      const submitBtn = f.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.textContent = 'Đóng';
+      $('#btn-modal-sync-now', f)?.addEventListener('click', async () => {
+        SYNC.phpDisabled = false;
+        SYNC.warned = false;
+        closeModal();
+        toast('🔄 Đang kết nối và đồng bộ với máy chủ...');
+        const ok = isDirty() ? (await pushServer())?.ok : await syncFromServer({ force: true });
+        if (ok) toast('✅ Đã đồng bộ dữ liệu thành công với máy chủ!');
+        else toast(`⚠️ Đồng bộ thất bại: ${SYNC.lastError || 'Không kết nối được api.php'}`, true);
+      });
+      $('#btn-modal-export-backup', f)?.addEventListener('click', () => exportJSON());
+    });
+  }
+
+  async function fetchWithTimeout(url, opts = {}, timeoutMs = 12000) {
     if (typeof AbortController === 'undefined') return fetch(url, opts);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -633,197 +790,13 @@
     }
   }
 
-  function scheduleDirtyRetry(delayMs = 12000) {
+  function scheduleDirtyRetry(delayMs = 15000) {
     if (SYNC.retryTimer) return;
     const wait = Math.max(5000, delayMs);
     SYNC.retryTimer = setTimeout(() => {
       SYNC.retryTimer = null;
-      if (isDirty() && !SYNC.pushing) pushServer({ immediate: true });
+      if (isDirty() && isLoggedIn && !SYNC.pushing) pushServer();
     }, wait);
-  }
-
-  async function gzEncodeB64Url(str) {
-    if (typeof CompressionStream === 'undefined') return null;
-    const bytes = new TextEncoder().encode(str);
-    const cs = new CompressionStream('gzip');
-    const writer = cs.writable.getWriter();
-    writer.write(bytes);
-    writer.close();
-    const buf = await new Response(cs.readable).arrayBuffer();
-    const u8 = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
-  async function gzDecodeB64Url(b64url) {
-    if (typeof DecompressionStream === 'undefined') return null;
-    let b64 = String(b64url || '').replace(/-/g, '+').replace(/_/g, '/');
-    while (b64.length % 4) b64 += '=';
-    const bin = atob(b64);
-    const u8 = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-    const ds = new DecompressionStream('gzip');
-    const writer = ds.writable.getWriter();
-    writer.write(u8);
-    writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
-    return new TextDecoder().decode(buf);
-  }
-
-  async function pushBackupChunks(rawJson) {
-    try {
-      const gz = await gzEncodeB64Url(rawJson);
-      if (!gz) return 0;
-      const size = 190;
-      const chunks = [];
-      for (let i = 0; i < gz.length; i += size) chunks.push(gz.slice(i, i + size));
-      const batchSize = 10;
-      for (let b = 0; b < chunks.length; b += batchSize) {
-        const slice = chunks.slice(b, b + batchSize);
-        await Promise.all(slice.map((c, idx) =>
-          fetch(`${CLOUD_KV_BASE}/UpdateValue/${CLOUD_APP_KEY}/c${b + idx}/${c}`, { method: 'POST' }).catch(() => null)
-        ));
-      }
-      return chunks.length;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  async function cloudPush(rawJson, updatedAt) {
-    const ts = updatedAt || Date.now();
-    const attemptPut = async () => {
-      const nr = await fetchWithTimeout(`https://ntfy.sh/${CLOUD_NTFY_TOPIC}`, {
-        method: 'PUT',
-        headers: { 'Filename': 'kpi_store.json', 'Title': String(ts) },
-        body: rawJson
-      }, 12000);
-      if (nr.ok) {
-        const nj = await nr.json();
-        if (nj?.id) return { ok: true, id: nj.id };
-      }
-      const retrySec = Math.min(30, Math.max(3, parseInt(nr.headers?.get?.('Retry-After') || '0', 10) || (nr.status === 429 ? 10 : 5)));
-      return { ok: false, status: nr.status, retrySec };
-    };
-
-    let res = await attemptPut();
-    if (!res.ok && res.status === 429 && res.retrySec <= 6) {
-      await new Promise(r => setTimeout(r, res.retrySec * 1000));
-      res = await attemptPut();
-    }
-    if (!res.ok) {
-      if (res.status === 429) {
-        const waitMs = Math.max(10000, (res.retrySec || 10) * 1000);
-        SYNC.backoffUntil = Date.now() + waitMs;
-        scheduleDirtyRetry(waitMs + 1000);
-        throw new Error(`Máy chủ Cloud tạm giới hạn tốc độ (HTTP 429), hệ thống sẽ tự động đồng bộ lại sau ${Math.ceil(waitMs / 1000)} giây`);
-      }
-      throw new Error(`Không tải được gói đồng bộ lên Cloud (HTTP ${res.status || 'network'})`);
-    }
-
-    SYNC.lastNtfyId = res.id;
-    SYNC.backoffUntil = 0;
-    return { ok: true, ntfyId: res.id };
-  }
-
-  async function cloudPullMeta() {
-    if (SYNC.backoffUntil && Date.now() < SYNC.backoffUntil) {
-      return { empty: false, rateLimited: true };
-    }
-    const nowSec = Math.floor(Date.now() / 1000);
-    // Ưu tiên đọc trực tiếp từ luồng ntfy (nhanh, có timeout tránh treo)
-    try {
-      const r2 = await fetchWithTimeout(`https://ntfy.sh/${CLOUD_NTFY_TOPIC}/json?poll=1&since=all&_t=${Date.now()}`, { cache: 'no-store' }, 8000);
-      if (r2.status === 429) {
-        const retrySec = Math.min(60, Math.max(10, parseInt(r2.headers?.get?.('Retry-After') || '15', 10) || 15));
-        SYNC.backoffUntil = Date.now() + retrySec * 1000;
-        return { empty: false, rateLimited: true };
-      }
-      if (r2.ok) {
-        const txt = (await r2.text()).trim();
-        if (txt) {
-          const lines = txt.split('\n').filter(Boolean).map(l => {
-            try { return JSON.parse(l); } catch (_) { return null; }
-          }).filter(Boolean);
-          const candidates = lines
-            .filter(m => m && m.id && (!m.attachment?.expires || m.attachment.expires > nowSec))
-            .reverse();
-          if (candidates.length) {
-            const last = candidates[0];
-            const exactTs = (last.title && /^\d{12,}$/.test(String(last.title).trim()))
-              ? +String(last.title).trim()
-              : ((last.time || 0) * 1000 + 999);
-            return {
-              empty: false,
-              updatedAt: exactTs,
-              chunkCount: 0,
-              ntfyId: last.id,
-              ntfyIds: candidates.slice(0, 5).map(m => m.id)
-            };
-          }
-        }
-      }
-    } catch (_) {}
-
-    // Dự phòng: đọc con trỏ meta từ keyvalue (timeout ngắn 4s để không bao giờ treo)
-    try {
-      const r = await fetchWithTimeout(`${CLOUD_KV_BASE}/GetValue/${CLOUD_APP_KEY}/meta?_t=${Date.now()}`, { cache: 'no-store' }, 4000);
-      if (r.ok) {
-        const raw = (await r.json()) || '';
-        if (raw && String(raw).startsWith('v3_')) {
-          const [, tsStr, cntStr, ntfyId] = String(raw).split('_');
-          return { empty: false, updatedAt: +tsStr || 0, chunkCount: +cntStr || 0, ntfyId: ntfyId || 'none', ntfyIds: ntfyId && ntfyId !== 'none' ? [ntfyId] : [] };
-        }
-      }
-    } catch (_) {}
-
-    return { empty: true };
-  }
-
-  async function cloudPullData(meta) {
-    const ids = Array.isArray(meta.ntfyIds) && meta.ntfyIds.length
-      ? meta.ntfyIds
-      : (meta.ntfyId && meta.ntfyId !== 'none' ? [meta.ntfyId] : []);
-    for (const id of ids) {
-      try {
-        const r = await fetchWithTimeout(`https://ntfy.sh/file/${id}.json?_t=${meta.updatedAt || Date.now()}`, { cache: 'no-store' }, 10000);
-        if (r.ok) {
-          const d = await r.json();
-          if (valid(d)) {
-            SYNC.lastNtfyId = id;
-            return d;
-          }
-        }
-      } catch (_) {}
-    }
-    if (meta.chunkCount > 0) {
-      try {
-        const chunks = new Array(meta.chunkCount);
-        const batchSize = 10;
-        for (let b = 0; b < meta.chunkCount; b += batchSize) {
-          const end = Math.min(b + batchSize, meta.chunkCount);
-          const idxs = [];
-          for (let i = b; i < end; i++) idxs.push(i);
-          const vals = await Promise.all(idxs.map(i =>
-            fetchWithTimeout(`${CLOUD_KV_BASE}/GetValue/${CLOUD_APP_KEY}/c${i}?_t=${meta.updatedAt}`, { cache: 'no-store' }, 4000).then(r => r.json())
-          ));
-          vals.forEach((v, k) => { chunks[b + k] = v || ''; });
-        }
-        const jsonStr = await gzDecodeB64Url(chunks.join(''));
-        if (jsonStr) {
-          const d = JSON.parse(jsonStr);
-          if (valid(d)) return d;
-        }
-      } catch (_) {}
-    }
-    // Dự phòng cuối: tải từ file data/default_store.json đi kèm trên Hosting
-    const rf = await fetchWithTimeout(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' }, 8000);
-    if (rf.ok) {
-      const df = await rf.json();
-      if (valid(df)) return df;
-    }
-    throw new Error('Không tải được dữ liệu đồng bộ từ Cloud');
   }
 
   async function readJsonResponse(res) {
@@ -831,8 +804,8 @@
     try {
       return JSON.parse(text);
     } catch (_) {
-      const snippet = text.trim().slice(0, 60);
-      if (snippet.startsWith('<?php') || snippet.toLowerCase().startsWith('<!doctype') || snippet.startsWith('<html')) {
+      const snippet = text.trim().slice(0, 120);
+      if (snippet.startsWith('<?php') || snippet.toLowerCase().startsWith('<!doctype') || snippet.startsWith('<html') || res.status === 404 || res.status === 405) {
         SYNC.phpDisabled = true;
         throw new Error('PHP_DISABLED');
       }
@@ -840,60 +813,92 @@
     }
   }
 
-  function reportSyncError(msg) {
+  function formatSyncErrorMessage(err) {
+    if (!err) return 'Không kết nối được máy chủ (api.php)';
+    const msg = typeof err === 'string' ? err : (err.message || '');
+    if (msg === 'PHP_DISABLED') {
+      return 'Hosting chưa bật PHP (api.php chưa chạy). Hãy bật PHP trên Plesk/cPanel để lưu dữ liệu chung!';
+    }
+    if (err.name === 'AbortError') {
+      return 'Kết nối đến máy chủ api.php bị quá thời gian chờ (timeout)';
+    }
+    return msg || 'Không kết nối được máy chủ (api.php)';
+  }
+
+  function reportSyncError(msg, isPhpDisabled = false) {
     SYNC.ok = false;
+    SYNC.status = isPhpDisabled ? 'php_disabled' : 'error';
     SYNC.lastError = msg;
+    updateSyncIndicator();
     console.warn('[KPI sync]', msg);
     if (isLoggedIn && !SYNC.warned) {
       SYNC.warned = true;
-      toast(`⚠️ Chưa đồng bộ được dữ liệu lên máy chủ: ${msg}. Dữ liệu tạm lưu trên trình duyệt và sẽ tự thử lại.`, true);
+      toast(`⚠️ Chưa lưu được lên máy chủ: ${msg}. Dữ liệu tạm giữ trên trình duyệt — bấm vào trạng thái góc trên để kiểm tra.`, true);
     }
   }
 
   async function doPush() {
     if (!S.updatedAt) S.updatedAt = Date.now();
     const isReplace = Boolean(SYNC.replacePending);
+    SYNC.status = 'syncing';
+    updateSyncIndicator();
 
-    // Kéo bản mới nhất từ Server/Cloud về HỢP NHẤT (merge) trước khi đẩy lên để KHÔNG bao giờ ghi đè mất KPI của người khác
     let mergedFromRemote = false;
-    if (!isReplace) {
-      try {
-        const remote = await fetchRemoteState(0, true);
-        if (remote && !remote.empty && remote.data && valid(remote.data)) {
-          const prevRemoteTs = +remote.updatedAt || +remote.data.updatedAt || 0;
-          const merged = mergeStates(remote.data, S);
-          const realU = authUser(merged.users);
-          if (realU) merged.currentUserId = realU.id;
-          merged.updatedAt = Math.max(Date.now(), prevRemoteTs + 1, +S.updatedAt || 0);
-          S = merged;
-          computeRollups();
-          try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
-          mergedFromRemote = true;
-        }
-      } catch (_) {
-        // Nếu tạm không kéo được remote thì vẫn đẩy bản hiện tại để không mất dữ liệu vừa nhập
-      }
-    }
+    const maxAttempts = 3;
 
-    const pushedTs = S.updatedAt;
-    const rawJson = JSON.stringify(S);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const pushedTs = S.updatedAt;
+      const bodyStr = JSON.stringify({
+        payload: S,
+        baseUpdatedAt: SYNC.lastServerUpdatedAt || 0,
+        replace: isReplace
+      });
 
-    if (!SYNC.phpDisabled) {
       try {
         const res = await fetchWithTimeout(apiUrl(), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: rawJson,
+          body: bodyStr,
           cache: 'no-store'
-        }, 10000);
+        }, 15000);
         const data = await readJsonResponse(res);
-        if (res.ok && data.ok) {
+
+        // Máy chủ trả về 409 Conflict: có bộ phận khác vừa lưu trước → tự động hợp nhất (merge) rồi thử ghi lại
+        if (res.status === 409 && data?.conflict && valid(data.data)) {
+          saveLocalBackupSnapshot(S);
+          const srvTs = +data.updatedAt || +data.data.updatedAt || 0;
+          const merged = mergeStates(data.data, S, true);
+          const realU = authUser(merged.users);
+          if (realU) merged.currentUserId = realU.id;
+          merged.updatedAt = Math.max(Date.now(), srvTs + 1, +S.updatedAt || 0);
+          SYNC.lastServerUpdatedAt = srvTs;
+          S = merged;
+          computeRollups();
+          try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
+          mergedFromRemote = true;
+          if (attempt < maxAttempts) continue;
+          reportSyncError('Có nhiều người cùng lưu đồng thời, hệ thống sẽ tự thử lại sau vài giây.');
+          scheduleDirtyRetry(5000);
+          return { ok: false, error: SYNC.lastError };
+        }
+
+        if (res.ok && data?.ok) {
+          const finalTs = +data.updatedAt || pushedTs;
+          SYNC.phpDisabled = false;
           SYNC.ok = true;
+          SYNC.status = 'synced';
           SYNC.warned = false;
           SYNC.lastError = '';
           SYNC.replacePending = false;
-          if (!SYNC.pending && S.updatedAt === pushedTs) setDirty(false);
+          SYNC.lastServerUpdatedAt = finalTs;
+          SYNC.lastSyncAt = Date.now();
+          if (S.updatedAt < finalTs) {
+            S.updatedAt = finalTs;
+            try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
+          }
+          if (!SYNC.pending && S.updatedAt <= finalTs) setDirty(false);
           else SYNC.pending = true;
+          updateSyncIndicator();
           if (mergedFromRemote && isLoggedIn && !isUserEditing()) {
             updateBadge();
             updateUserWidget();
@@ -901,35 +906,27 @@
           }
           return { ok: true };
         }
-        if (res.status === 404 || res.status === 405) SYNC.phpDisabled = true;
-      } catch (e) {
-        if (e.message === 'PHP_DISABLED') SYNC.phpDisabled = true;
-      }
-    }
 
-    try {
-      await cloudPush(rawJson, pushedTs);
-      SYNC.ok = true;
-      SYNC.warned = false;
-      SYNC.lastError = '';
-      SYNC.replacePending = false;
-      if (!SYNC.pending && S.updatedAt === pushedTs) setDirty(false);
-      else SYNC.pending = true;
-      if (mergedFromRemote && isLoggedIn && !isUserEditing()) {
-        updateBadge();
-        updateUserWidget();
-        render();
+        const errMsg = data?.error || `Máy chủ từ chối lưu dữ liệu (HTTP ${res.status})`;
+        const isPhpOff = res.status === 404 || res.status === 405;
+        if (isPhpOff) SYNC.phpDisabled = true;
+        reportSyncError(isPhpOff ? formatSyncErrorMessage({ message: 'PHP_DISABLED' }) : errMsg, isPhpOff);
+        scheduleDirtyRetry(15000);
+        return { ok: false, error: SYNC.lastError };
+      } catch (e) {
+        const isPhpOff = e.message === 'PHP_DISABLED';
+        if (isPhpOff) SYNC.phpDisabled = true;
+        reportSyncError(formatSyncErrorMessage(e), isPhpOff);
+        scheduleDirtyRetry(15000);
+        return { ok: false, error: SYNC.lastError };
       }
-      return { ok: true };
-    } catch (e) {
-      reportSyncError(e.message || 'Không kết nối được máy chủ đồng bộ');
-      scheduleDirtyRetry(12000);
-      return { ok: false, error: SYNC.lastError };
     }
+    return { ok: false, error: SYNC.lastError };
   }
 
-  // Gộp các lần lưu liên tiếp (debounce nhẹ 900ms để tránh gửi dồn nhiều request gây HTTP 429)
+  // Gộp các lần lưu liên tiếp (debounce ngắn 350ms cho server PHP cục bộ)
   function schedulePush(immediate = false) {
+    updateSyncIndicator();
     if (immediate) {
       if (SYNC.pushTimer) { clearTimeout(SYNC.pushTimer); SYNC.pushTimer = null; }
       return pushServer();
@@ -938,7 +935,7 @@
     SYNC.pushTimer = setTimeout(() => {
       SYNC.pushTimer = null;
       pushServer();
-    }, 900);
+    }, 350);
     return Promise.resolve({ ok: true, queued: true });
   }
 
@@ -956,8 +953,10 @@
         r = await doPush();
       } while (SYNC.pending);
       SYNC.pushing = null;
+      updateSyncIndicator();
       return r;
     })();
+    updateSyncIndicator();
     return SYNC.pushing;
   }
 
@@ -967,45 +966,56 @@
     return Boolean(a && a.classList?.contains('cell-input'));
   }
 
-  async function fetchRemoteState(localTs, force = false) {
-    if (!SYNC.phpDisabled) {
-      try {
-        const res = await fetchWithTimeout(apiUrl('_t=' + Date.now()), { cache: 'no-store' }, 8000);
-        const data = await readJsonResponse(res);
-        if (res.ok && (data?.empty || valid(data))) {
-          return { source: 'php', empty: Boolean(data.empty), updatedAt: +data.updatedAt || 0, data: data.empty ? null : data };
-        }
-        if (res.status === 404 || res.status === 405) SYNC.phpDisabled = true;
-      } catch (e) {
-        if (e.message === 'PHP_DISABLED') SYNC.phpDisabled = true;
+  async function fetchStaticDefaultStore() {
+    try {
+      const rf = await fetchWithTimeout(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' }, 8000);
+      if (rf.ok) {
+        const df = await rf.json();
+        if (valid(df)) return df;
       }
-    }
-    const meta = await cloudPullMeta();
-    if (meta.rateLimited) {
-      return { source: 'cloud', empty: false, rateLimited: true, updatedAt: localTs || 0, data: null };
-    }
-    if (meta.empty) {
-      try {
-        const rf = await fetchWithTimeout(`data/default_store.json?_t=${Date.now()}`, { cache: 'no-store' }, 8000);
-        if (rf.ok) {
-          const df = await rf.json();
-          if (valid(df)) return { source: 'static', empty: false, updatedAt: +df.updatedAt || 1, data: df };
-        }
-      } catch (_) {}
-      return { source: 'cloud', empty: true, updatedAt: 0, data: null };
-    }
-    // Tránh tải lại cùng một gói ntfyId đã đồng bộ rồi (giảm 50% số request lên ntfy.sh)
-    if (meta.ntfyId && SYNC.lastNtfyId && meta.ntfyId === SYNC.lastNtfyId) {
-      return { source: 'cloud', empty: false, updatedAt: meta.updatedAt, data: null };
-    }
-    if (!force && localTs > 0 && localTs >= meta.updatedAt) {
-      return { source: 'cloud', empty: false, updatedAt: meta.updatedAt, data: null };
-    }
-    const data = await cloudPullData(meta);
-    return { source: 'cloud', empty: false, updatedAt: +data.updatedAt || meta.updatedAt || 0, data };
+    } catch (_) {}
+    return null;
   }
 
-  // Tải dữ liệu mới từ Server/Cloud về máy – nếu đang có thay đổi cục bộ chưa đồng bộ thì hợp nhất & đẩy lên thay vì ghi đè
+  async function fetchRemoteState(localTs, force = false) {
+    // 1) Kiểm tra meta siêu nhẹ (~100 byte) khi polling định kỳ
+    if (!force) {
+      const metaRes = await fetchWithTimeout(apiUrl('meta=1&_t=' + Date.now()), { cache: 'no-store' }, 8000);
+      const meta = await readJsonResponse(metaRes);
+      if (!metaRes.ok || !meta?.ok) {
+        throw new Error(meta?.error || `Lỗi kiểm tra máy chủ (HTTP ${metaRes.status})`);
+      }
+      SYNC.phpDisabled = false;
+      if (meta.empty) {
+        return { source: 'php', empty: true, updatedAt: 0, data: null };
+      }
+      const srvTs = +meta.updatedAt || 0;
+      const srvReplaceAt = +meta.replaceAt || 0;
+      SYNC.lastServerUpdatedAt = srvTs;
+      if (localTs > 0 && srvTs <= localTs && srvReplaceAt <= (+S.replaceAt || 0)) {
+        return { source: 'php', empty: false, unchanged: true, updatedAt: srvTs, data: null };
+      }
+    }
+
+    // 2) Tải toàn bộ dữ liệu từ máy chủ PHP (data/kpi_store.json)
+    const res = await fetchWithTimeout(apiUrl('_t=' + Date.now()), { cache: 'no-store' }, 12000);
+    const data = await readJsonResponse(res);
+    if (!res.ok) {
+      throw new Error(data?.error || `Lỗi tải dữ liệu từ máy chủ (HTTP ${res.status})`);
+    }
+    SYNC.phpDisabled = false;
+    if (data?.empty) {
+      return { source: 'php', empty: true, updatedAt: 0, data: null };
+    }
+    if (!valid(data)) {
+      throw new Error('Dữ liệu trên máy chủ api.php không đúng định dạng KPI');
+    }
+    const srvTs = +data.updatedAt || 0;
+    SYNC.lastServerUpdatedAt = srvTs;
+    return { source: 'php', empty: false, updatedAt: srvTs, data };
+  }
+
+  // Tải dữ liệu mới từ Máy chủ PHP về máy – LUÔN hợp nhất (merge) an toàn để không bao giờ xóa nhầm KPI trên máy
   async function syncFromServer({ force = false } = {}) {
     try {
       if (SYNC.pushing) return true; // Đang đẩy dữ liệu mới lên thì không kéo bản cũ về đè
@@ -1013,24 +1023,76 @@
         const pr = await pushServer();
         return Boolean(pr?.ok);
       }
+
       const localTs = +S.updatedAt || 0;
       const remote = await fetchRemoteState(localTs, force);
       SYNC.ok = true;
+      SYNC.lastError = '';
+      SYNC.lastSyncAt = Date.now();
 
-      if (remote.empty) return true;
+      // Trường hợp máy chủ PHP mới bật lần đầu chưa có file data/kpi_store.json
+      if (remote.empty) {
+        if (hasRealLocalData(S)) {
+          // Giữ nguyên dữ liệu thật trên máy (KHÔNG ghi đè bằng default_store.json) và đánh dấu đẩy lên khởi tạo Server
+          setDirty(true);
+          SYNC.status = 'dirty';
+          updateSyncIndicator();
+          if (isLoggedIn) pushServer();
+          return true;
+        }
+        // Trình duyệt hoàn toàn trắng & Server rỗng → nạp dữ liệu khởi tạo ban đầu từ data/default_store.json
+        const df = await fetchStaticDefaultStore();
+        if (df) {
+          const seeded = applyUiPrefs(normalize(df));
+          seeded.updatedAt = +df.updatedAt || 1;
+          S = seeded;
+          try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
+          computeRollups();
+          updateBadge();
+          updateUserWidget();
+          if (isLoggedIn) render();
+        }
+        SYNC.status = 'synced';
+        updateSyncIndicator();
+        return true;
+      }
+
+      if (remote.unchanged) {
+        SYNC.status = isDirty() ? 'dirty' : 'synced';
+        updateSyncIndicator();
+        return true;
+      }
 
       const srvTs = remote.updatedAt;
-      if (!force && localTs > 0 && localTs >= srvTs) return true;
-      if (force && localTs > srvTs && !isDirty()) return true;
-      if (!remote.data || !valid(remote.data)) return true;
-      if (!force && isUserEditing()) return true;
+      if (!remote.data || !valid(remote.data)) {
+        SYNC.status = isDirty() ? 'dirty' : 'synced';
+        updateSyncIndicator();
+        return true;
+      }
+      if (!force && isUserEditing()) {
+        SYNC.status = isDirty() ? 'dirty' : 'synced';
+        updateSyncIndicator();
+        return true;
+      }
+
+      const remoteReplaceAt = +remote.data.replaceAt || 0;
+      const localReplaceAt = +S.replaceAt || 0;
+      const isIntentionalRemoteReplace = remoteReplaceAt > localReplaceAt && !isDirty();
 
       let nextState;
-      if (isDirty()) {
-        nextState = mergeStates(remote.data, S);
-      } else {
+      let rescuedLocalChanges = false;
+      if (localTs === 0 || !hasRealLocalData(S) || isIntentionalRemoteReplace) {
         nextState = applyUiPrefs(normalize(remote.data));
+      } else {
+        // Luôn hợp nhất theo từng entity + tombstone (KHÔNG ghi đè mù quáng) để không bao giờ mất KPI đã nhập
+        saveLocalBackupSnapshot(S);
+        nextState = mergeStates(remote.data, S, isDirty());
+        const remoteNorm = normalize(JSON.parse(JSON.stringify(remote.data)));
+        if (canonicalDataSignature(nextState) !== canonicalDataSignature(remoteNorm)) {
+          rescuedLocalChanges = true;
+        }
       }
+
       const activeAuth = authUser(nextState.users);
       if (activeAuth) {
         nextState.currentUserId = activeAuth.id;
@@ -1041,11 +1103,29 @@
       updateBadge();
       updateUserWidget();
       if (isLoggedIn) render();
-      if (isDirty() && isLoggedIn) pushServer();
+
+      if (isDirty() || rescuedLocalChanges) {
+        setDirty(true);
+        S.updatedAt = Math.max(Date.now(), srvTs + 1, +S.updatedAt || 0);
+        try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (_) {}
+        if (isLoggedIn) {
+          pushServer();
+        } else {
+          SYNC.status = 'dirty';
+          updateSyncIndicator();
+        }
+      } else {
+        SYNC.status = 'synced';
+        updateSyncIndicator();
+      }
       return true;
     } catch (e) {
+      const isPhpOff = e.message === 'PHP_DISABLED';
+      if (isPhpOff) SYNC.phpDisabled = true;
       SYNC.ok = false;
-      SYNC.lastError = e.message || 'Không kết nối được máy chủ';
+      SYNC.status = isPhpOff ? 'php_disabled' : 'error';
+      SYNC.lastError = formatSyncErrorMessage(e);
+      updateSyncIndicator();
       console.warn('[KPI sync]', SYNC.lastError);
       return false;
     }
@@ -1166,19 +1246,24 @@
     return null;
   }
 
-  function save(syncRemote = true, { replace = false } = {}) {
+  function save(syncRemote = true, { replace = false, immediate = false } = {}) {
     if (syncRemote) {
       S.updatedAt = Math.max(Date.now(), (+S.updatedAt || 0) + 1);
       setDirty(true);
-      if (replace) SYNC.replacePending = true;
+      SYNC.status = 'dirty';
+      if (replace) {
+        SYNC.replacePending = true;
+        S.replaceAt = S.updatedAt;
+      }
     }
     // Không bao giờ để Tab xem góc nhìn (Preview Tab) ghi đè currentUserId của phiên chính
     const realU = authUser();
     if (realU) S.currentUserId = realU.id;
     try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) { toast('Không lưu được dữ liệu vào trình duyệt', true); }
-    if (syncRemote && isLoggedIn) schedulePush(false);
+    if (syncRemote && isLoggedIn) schedulePush(immediate || replace);
     updateBadge();
     updateUserWidget();
+    updateSyncIndicator();
   }
 
   /* ---------- Phân quyền & Giới hạn dữ liệu (RBAC Data Scoping) ---------- */
@@ -5519,7 +5604,7 @@
     const k = list[idx];
     if (!confirm(`Xóa KPI "${k.name}"?\nCác liên kết từ cấp dưới tới KPI này cũng sẽ được gỡ bỏ.`)) return;
     list.splice(idx, 1);
-    const delTs = Date.now();
+    const delTs = nextTs();
     markDeleted('kpis', kid, delTs);
     let cleaned = 0;
     S.depts.forEach(d => {
@@ -6145,6 +6230,7 @@
       case 'export': exportJSON(); break;
       case 'import': $('#import-file').click(); break;
       case 'reset': resetData(); break;
+      case 'sync-status': openSyncStatusModal(); break;
       case 'do-clean-reset': {
         closeModal();
         if (!confirm('Xác nhận làm sạch toàn bộ dữ liệu mẫu?\n- Xóa toàn bộ nhân sự mẫu\n- Chỉ giữ lại duy nhất tài khoản Admin (ductam@runsystem.net)\n- Làm trống số liệu thực tế và đặt kỳ chạy thử mặc định là Tháng 12/2026\n(Hãy "Xuất JSON" nếu bạn cần sao lưu trước khi xóa).')) break;
@@ -6247,7 +6333,7 @@
           break;
         }
         if (confirm(`Bạn có chắc muốn xóa tài khoản "${u.name}" (${u.email})?`)) {
-          const delTs = Date.now();
+          const delTs = nextTs();
           markDeleted('users', u.id, delTs);
           S.users = S.users.filter(x => x.id !== u.id);
           if (u.empId) {
@@ -6307,7 +6393,7 @@
         const d = deptById(ds.eid); if (!d) break;
         if (S.emps.some(e => e.deptId === d.id)) { toast('Bộ phận còn nhân sự – hãy chuyển hoặc xóa nhân sự trước', true); break; }
         if (!confirm(`Xóa bộ phận "${d.name}" cùng ${d.kpis.length} KPI?`)) break;
-        markDeleted('depts', d.id, Date.now());
+        markDeleted('depts', d.id, nextTs());
         S.depts = S.depts.filter(x => x !== d); UI.selDept = null;
         save(); render(); toast('Đã xóa bộ phận');
         break;
@@ -6547,6 +6633,7 @@
     showLoginOverlay();
   }
 
+  updateSyncIndicator();
   syncFromServer();
   // Gia hạn phiên khi người dùng có thao tác và kiểm tra tự động hết hạn sau 30 phút không hoạt động
   ['click', 'keydown', 'input', 'change', 'touchstart'].forEach(evName => {
@@ -6554,21 +6641,31 @@
   });
   setInterval(checkSessionTimeout, 15000);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') checkSessionTimeout();
+    if (document.visibilityState === 'visible') {
+      checkSessionTimeout();
+    } else if (isLoggedIn && (SYNC.pushTimer || isDirty())) {
+      pushServer();
+    }
   });
-  // Định kỳ lấy dữ liệu mới nhất từ Server (2 phút/lần khi tab hiển thị để tránh quá tải Cloud)
-  setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, 120000);
+  window.addEventListener('pagehide', () => {
+    if (isLoggedIn && (SYNC.pushTimer || isDirty())) {
+      pushServer();
+    }
+  });
+  // Định kỳ kiểm tra cập nhật mới từ Server PHP bằng meta siêu nhẹ (45 giây/lần khi tab hiển thị)
+  setInterval(() => { if (document.visibilityState === 'visible') syncFromServer(); }, 45000);
   window.addEventListener('focus', () => {
     checkSessionTimeout();
     const now = Date.now();
-    if (now - (SYNC.lastFocusSyncAt || 0) >= 45000) {
+    if (now - (SYNC.lastFocusSyncAt || 0) >= 20000) {
       SYNC.lastFocusSyncAt = now;
       syncFromServer();
     }
   });
   window.addEventListener('online', () => { if (isLoggedIn && isDirty()) pushServer(); else syncFromServer(); });
   window.addEventListener('beforeunload', ev => {
-    if (isLoggedIn && (SYNC.pushing || isDirty())) {
+    if (isLoggedIn && (SYNC.pushing || SYNC.pushTimer || isDirty())) {
+      pushServer();
       ev.preventDefault();
       ev.returnValue = 'Dữ liệu KPI đang được đồng bộ lên máy chủ. Vui lòng chờ 1 giây trước khi đóng trang.';
     }

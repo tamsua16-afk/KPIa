@@ -25,4 +25,7 @@ package-lock.json
 tests/
 worker/
 data/kpi_store.json
+data/.kpi_store.lock
+data/*.tmp*
+data/backups/
 kpi_store.json
