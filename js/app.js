@@ -688,7 +688,7 @@
   }
 
   function storageLabel(cfg = getStorageConfig()) {
-    if (cfg.mode === 'gas') return 'Google Drive';
+    if (cfg.mode === 'gas') return 'Google Cloud';
     if (cfg.mode === 'firebase') return 'Firebase DB';
     return 'Server PHP';
   }
