@@ -39,7 +39,7 @@ const ROLES = {
 
 const RULES = {
   dept: { iid: [30, 70], dept: [30, 70], deptKpiCount: [3, 5] },
-  emp: { iid: [20, 40], dept: [30, 50], own: [20, 40], maxKpi: 8 },
+  emp: { iid: [10, 10], dept: [30, 30], own: [60, 60], maxKpi: 8 },
   cap: 150 // % tối đa ghi nhận cho 1 KPI (trần 150%)
 };
 
@@ -472,41 +472,41 @@ function buildSampleData() {
     // --- PHÒNG KINH DOANH ---
     E({
       id: 'emp_tuan', name: 'Nguyễn Minh Tuấn', title: 'Trưởng phòng Kinh doanh', role: 'manager', deptId: 'd_sales',
-      iidLinks: [{ kpiId: 'iid_rev', weight: 30 }], deptLinks: [{ kpiId: 'dk_sales_rev', weight: 25 }, { kpiId: 'dk_sales_deal', weight: 15 }],
+      iidLinks: [{ kpiId: 'iid_rev', weight: 10 }], deptLinks: [{ kpiId: 'dk_sales_rev', weight: 20 }, { kpiId: 'dk_sales_deal', weight: 10 }],
       kpis: [
-        kpi({ name: 'Doanh số Key account', unit: 'tỷ', target: 200, weight: 20, linkTo: 'dk_sales_rev', owner: 'Nguyễn Minh Tuấn', source: 'CRM' }),
-        kpi({ name: 'Tỷ lệ đạt quota của team', unit: '%', target: 90, aggregation: 'avg', weight: 10, linkTo: 'dk_sales_rev', owner: 'Nguyễn Minh Tuấn', source: 'CRM' })
+        kpi({ name: 'Doanh số Key account', unit: 'tỷ', target: 200, weight: 40, linkTo: 'dk_sales_rev', owner: 'Nguyễn Minh Tuấn', source: 'CRM' }),
+        kpi({ name: 'Tỷ lệ đạt quota của team', unit: '%', target: 90, aggregation: 'avg', weight: 20, linkTo: 'dk_sales_rev', owner: 'Nguyễn Minh Tuấn', source: 'CRM' })
       ]
     }),
     E({
       id: 'emp_lan', name: 'Đỗ Thị Lan', title: 'Account Executive', role: 'staff', deptId: 'd_sales',
-      iidLinks: [{ kpiId: 'iid_rev', weight: 20 }], deptLinks: [{ kpiId: 'dk_sales_rev', weight: 30 }, { kpiId: 'dk_sales_deal', weight: 10 }],
+      iidLinks: [{ kpiId: 'iid_rev', weight: 10 }], deptLinks: [{ kpiId: 'dk_sales_rev', weight: 20 }, { kpiId: 'dk_sales_deal', weight: 10 }],
       kpis: [
         kpi({
           name: 'Doanh số Tên miền & Web Hosting',
           desc: 'Chỉ tiêu doanh số ký mới dịch vụ Tên miền và Web Hosting cá nhân phụ trách',
-          unit: 'tỷ', target: 140, weight: 25, linkTo: 'dk_sales_rev', owner: 'Đỗ Thị Lan', source: 'CRM Tenten'
+          unit: 'tỷ', target: 140, weight: 35, linkTo: 'dk_sales_rev', owner: 'Đỗ Thị Lan', source: 'CRM Tenten'
         }),
         kpi({
           name: 'Số hợp đồng ký mới (Đỗ Thị Lan)',
           desc: 'Số lượng hợp đồng đăng ký mới dịch vụ hoàn tất trong năm',
-          unit: 'HĐ', target: 120, weight: 15, linkTo: 'dk_sales_deal', owner: 'Đỗ Thị Lan', source: 'CRM Tenten'
+          unit: 'HĐ', target: 120, weight: 25, linkTo: 'dk_sales_deal', owner: 'Đỗ Thị Lan', source: 'CRM Tenten'
         })
       ]
     }),
     E({
       id: 'emp_huy', name: 'Trần Quốc Huy', title: 'Senior Sales Representative', role: 'staff', deptId: 'd_sales',
-      iidLinks: [{ kpiId: 'iid_rev', weight: 20 }], deptLinks: [{ kpiId: 'dk_sales_rev', weight: 30 }, { kpiId: 'dk_sales_deal', weight: 10 }],
+      iidLinks: [{ kpiId: 'iid_rev', weight: 10 }], deptLinks: [{ kpiId: 'dk_sales_rev', weight: 20 }, { kpiId: 'dk_sales_deal', weight: 10 }],
       kpis: [
         kpi({
           name: 'Doanh số Cloud VPS & Email Server',
           desc: 'Chỉ tiêu doanh số ký mới hạ tầng máy chủ ảo Cloud VPS và giải pháp Email Doanh nghiệp',
-          unit: 'tỷ', target: 140, weight: 25, linkTo: 'dk_sales_rev', owner: 'Trần Quốc Huy', source: 'CRM Tenten'
+          unit: 'tỷ', target: 140, weight: 35, linkTo: 'dk_sales_rev', owner: 'Trần Quốc Huy', source: 'CRM Tenten'
         }),
         kpi({
           name: 'Số hợp đồng ký mới (Trần Quốc Huy)',
           desc: 'Số lượng hợp đồng khách hàng doanh nghiệp ký kết trong năm',
-          unit: 'HĐ', target: 120, weight: 15, linkTo: 'dk_sales_deal', owner: 'Trần Quốc Huy', source: 'CRM Tenten'
+          unit: 'HĐ', target: 120, weight: 25, linkTo: 'dk_sales_deal', owner: 'Trần Quốc Huy', source: 'CRM Tenten'
         })
       ]
     }),
@@ -514,51 +514,51 @@ function buildSampleData() {
     // --- CUSTOMER SUCCESS ---
     E({
       id: 'emp_ha', name: 'Trần Thu Hà', title: 'Trưởng Customer Success', role: 'manager', deptId: 'd_cs',
-      iidLinks: [{ kpiId: 'iid_nrr', weight: 20 }, { kpiId: 'iid_churn', weight: 10 }], deptLinks: [{ kpiId: 'dk_cs_upsell', weight: 20 }, { kpiId: 'dk_cs_ret', weight: 20 }],
+      iidLinks: [{ kpiId: 'iid_nrr', weight: 5 }, { kpiId: 'iid_churn', weight: 5 }], deptLinks: [{ kpiId: 'dk_cs_upsell', weight: 15 }, { kpiId: 'dk_cs_ret', weight: 15 }],
       kpis: [
-        kpi({ name: 'Số tài khoản có kế hoạch thành công', unit: 'TK', target: 120, weight: 30, type: 'activity', linkTo: 'dk_cs_ret', owner: 'Trần Thu Hà', source: 'CRM' })
+        kpi({ name: 'Số tài khoản có kế hoạch thành công', unit: 'TK', target: 120, weight: 60, type: 'activity', linkTo: 'dk_cs_ret', owner: 'Trần Thu Hà', source: 'CRM' })
       ]
     }),
     E({
       id: 'emp_anh', name: 'Vũ Đức Anh', title: 'CS Lead', role: 'leader', deptId: 'd_cs',
-      iidLinks: [{ kpiId: 'iid_churn', weight: 25 }], deptLinks: [{ kpiId: 'dk_cs_ret', weight: 25 }, { kpiId: 'dk_cs_csat', weight: 15 }],
+      iidLinks: [{ kpiId: 'iid_churn', weight: 10 }], deptLinks: [{ kpiId: 'dk_cs_ret', weight: 20 }, { kpiId: 'dk_cs_csat', weight: 10 }],
       kpis: [
-        kpi({ name: 'Upsell danh mục CS Team', unit: 'tỷ', target: 150, weight: 20, linkTo: 'dk_cs_upsell', owner: 'Vũ Đức Anh', source: 'Billing' }),
-        kpi({ name: 'Số QBR với khách hàng', unit: 'buổi', target: 48, type: 'activity', weight: 15, linkTo: 'dk_cs_ret', owner: 'Vũ Đức Anh', source: 'Lịch làm việc' })
+        kpi({ name: 'Upsell danh mục CS Team', unit: 'tỷ', target: 150, weight: 35, linkTo: 'dk_cs_upsell', owner: 'Vũ Đức Anh', source: 'Billing' }),
+        kpi({ name: 'Số QBR với khách hàng', unit: 'buổi', target: 48, type: 'activity', weight: 25, linkTo: 'dk_cs_ret', owner: 'Vũ Đức Anh', source: 'Lịch làm việc' })
       ]
     }),
 
     // --- MARKETING ---
     E({
       id: 'emp_nam', name: 'Lê Hoàng Nam', title: 'Trưởng Marketing', role: 'manager', deptId: 'd_mkt',
-      iidLinks: [{ kpiId: 'iid_rev', weight: 25 }], deptLinks: [{ kpiId: 'dk_mkt_mql', weight: 25 }, { kpiId: 'dk_mkt_pipe', weight: 25 }],
+      iidLinks: [{ kpiId: 'iid_rev', weight: 10 }], deptLinks: [{ kpiId: 'dk_mkt_mql', weight: 15 }, { kpiId: 'dk_mkt_pipe', weight: 15 }],
       kpis: [
-        kpi({ name: 'ROI chiến dịch', unit: 'lần', target: 5, aggregation: 'avg', weight: 25, linkTo: 'dk_mkt_pipe', owner: 'Lê Hoàng Nam', source: 'Báo cáo Marketing' })
+        kpi({ name: 'ROI chiến dịch', unit: 'lần', target: 5, aggregation: 'avg', weight: 60, linkTo: 'dk_mkt_pipe', owner: 'Lê Hoàng Nam', source: 'Báo cáo Marketing' })
       ]
     }),
     E({
       id: 'emp_linh', name: 'Hoàng Mai Linh', title: 'Content Lead', role: 'leader', deptId: 'd_mkt',
-      iidLinks: [], deptLinks: [{ kpiId: 'dk_mkt_mql', weight: 30 }, { kpiId: 'dk_mkt_content', weight: 30 }],
+      iidLinks: [], deptLinks: [{ kpiId: 'dk_mkt_mql', weight: 20 }, { kpiId: 'dk_mkt_content', weight: 20 }],
       kpis: [
-        kpi({ name: 'Số bài viết xuất bản', unit: 'bài', target: 240, type: 'activity', weight: 25, linkTo: 'dk_mkt_content', owner: 'Hoàng Mai Linh', source: 'CMS' }),
-        kpi({ name: 'Lượt truy cập organic', unit: 'nghìn', target: 600, weight: 15, linkTo: 'dk_mkt_mql', owner: 'Hoàng Mai Linh', source: 'GA4' })
+        kpi({ name: 'Số bài viết xuất bản', unit: 'bài', target: 240, type: 'activity', weight: 35, linkTo: 'dk_mkt_content', owner: 'Hoàng Mai Linh', source: 'CMS' }),
+        kpi({ name: 'Lượt truy cập organic', unit: 'nghìn', target: 600, weight: 25, linkTo: 'dk_mkt_mql', owner: 'Hoàng Mai Linh', source: 'GA4' })
       ]
     }),
 
     // --- VẬN HÀNH & KỸ THUẬT ---
     E({
       id: 'emp_bao', name: 'Phạm Quốc Bảo', title: 'Trưởng Vận hành', role: 'manager', deptId: 'd_ops',
-      iidLinks: [{ kpiId: 'iid_gm', weight: 25 }], deptLinks: [{ kpiId: 'dk_ops_uptime', weight: 25 }, { kpiId: 'dk_ops_cost', weight: 20 }],
+      iidLinks: [{ kpiId: 'iid_gm', weight: 10 }], deptLinks: [{ kpiId: 'dk_ops_uptime', weight: 15 }, { kpiId: 'dk_ops_cost', weight: 15 }],
       kpis: [
-        kpi({ name: 'Tiết kiệm chi phí hạ tầng', unit: 'tỷ', target: 12, weight: 30, linkTo: 'dk_ops_cost', owner: 'Phạm Quốc Bảo', source: 'Báo cáo chi phí' })
+        kpi({ name: 'Tiết kiệm chi phí hạ tầng', unit: 'tỷ', target: 12, weight: 60, linkTo: 'dk_ops_cost', owner: 'Phạm Quốc Bảo', source: 'Báo cáo chi phí' })
       ]
     }),
     E({
       id: 'emp_son', name: 'Ngô Thanh Sơn', title: 'SRE Lead', role: 'leader', deptId: 'd_ops',
-      iidLinks: [{ kpiId: 'iid_churn', weight: 20 }], deptLinks: [{ kpiId: 'dk_ops_uptime', weight: 25 }, { kpiId: 'dk_ops_mttr', weight: 25 }],
+      iidLinks: [{ kpiId: 'iid_churn', weight: 10 }], deptLinks: [{ kpiId: 'dk_ops_uptime', weight: 15 }, { kpiId: 'dk_ops_mttr', weight: 15 }],
       kpis: [
-        kpi({ name: 'Số sự cố P1', unit: 'sự cố', target: 12, direction: 'down', weight: 20, linkTo: 'dk_ops_uptime', owner: 'Ngô Thanh Sơn', source: 'Jira Service' }),
-        kpi({ name: 'Tự động hóa runbook', unit: 'runbook', target: 24, weight: 10, linkTo: 'dk_ops_mttr', owner: 'Ngô Thanh Sơn', source: 'Git' })
+        kpi({ name: 'Số sự cố P1', unit: 'sự cố', target: 12, direction: 'down', weight: 40, linkTo: 'dk_ops_uptime', owner: 'Ngô Thanh Sơn', source: 'Jira Service' }),
+        kpi({ name: 'Tự động hóa runbook', unit: 'runbook', target: 24, weight: 20, linkTo: 'dk_ops_mttr', owner: 'Ngô Thanh Sơn', source: 'Git' })
       ]
     })
   ];

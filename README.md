@@ -12,7 +12,7 @@ Hệ thống quản lý, cascade và theo dõi đánh giá KPI 2027 dành cho Kh
 - **Tuân thủ nguyên tắc tỷ trọng**:
   - Khối IID: 5 KPI cốt lõi, tổng 100%.
   - Bộ phận: 30–70% IID, 3–5 KPI riêng (30–70%), tổng 100%.
-  - Cá nhân: 20–40% IID, 30–50% Bộ phận, 20–40% riêng (tối đa 8 KPI), tổng 100%.
+  - Cá nhân: 10% IID, 30% Bộ phận, 60% KPI cá nhân (tối đa 8 KPI), tổng 100%.
   - Quy tắc tính điểm KPI: Tỷ lệ hoàn thành từng KPI tối đa **150%**, nhân với hệ số tỷ trọng (%) của từng KPI rồi cộng tổng thành điểm KPI Bộ phận / Cá nhân (`Σ [Tỷ lệ hoàn thành (≤ 150%) × Tỷ trọng %]`).
 - **Theo dõi thực tế & Thiết lập hàng tháng (Monthly Tracking & Target Setup)**:
   - Ba chế độ linh hoạt: **Nhập Thực tế tháng (Actual)**, **Set KPI theo tháng (Target)**, và **Song song (MT & Thực tế)**.

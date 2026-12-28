@@ -43,6 +43,9 @@
   const pctTxt = p => p === null || p === undefined ? '–' : fmt(p, 1) + '%';
   const fmtShort = v => v >= 1000 ? fmt(v / 1000, 1) + 'k' : fmt(v, v < 10 ? 2 : 0);
   const inRange = (v, [lo, hi]) => v >= lo - 1e-9 && v <= hi + 1e-9;
+  const fmtRange = (r, unit = '%') => r[0] === r[1] ? `= ${r[0]}${unit}` : `${r[0]}–${r[1]}${unit}`;
+  const fmtRangePlain = (r, unit = '%') => r[0] === r[1] ? `${r[0]}${unit}` : `${r[0]}–${r[1]}${unit}`;
+  const fmtRuleReq = (r, unit = '%') => r[0] === r[1] ? `phải bằng ${r[0]}${unit}` : `phải trong ${r[0]}–${r[1]}${unit}`;
   const qOf = m => (+m <= 0 ? 0 : Math.ceil(+m / 3));
   const monthShort = m => MONTHS[+m] || ('T' + m);
   const monthFull = m => (typeof MONTH_NAMES !== 'undefined' && MONTH_NAMES[+m]) ? MONTH_NAMES[+m] : monthShort(m);
@@ -2086,8 +2089,8 @@
       n0 = issues.length;
       const nav = { view: 'depts', dept: d.id }, sc = 'Bộ phận: ' + d.name;
       const a = sum(d.iidLinks.map(l => l.weight)), b = sum(d.kpis.map(k => k.weight));
-      if (!inRange(a, R.iid)) I('err', sc, `Tỷ trọng nhận từ KPI IID phải trong ${R.iid[0]}–${R.iid[1]}%`, `Hiện tại: ${fmt(a)}%.`, nav);
-      if (!inRange(b, R.dept)) I('err', sc, `Tỷ trọng KPI riêng phải trong ${R.dept[0]}–${R.dept[1]}%`, `Hiện tại: ${fmt(b)}%.`, nav);
+      if (!inRange(a, R.iid)) I('err', sc, `Tỷ trọng nhận từ KPI IID ${fmtRuleReq(R.iid)}`, `Hiện tại: ${fmt(a)}%.`, nav);
+      if (!inRange(b, R.dept)) I('err', sc, `Tỷ trọng KPI riêng ${fmtRuleReq(R.dept)}`, `Hiện tại: ${fmt(b)}%.`, nav);
       if (Math.abs(a + b - 100) > .01) I('err', sc, 'Tổng tỷ trọng phải bằng 100%', `Hiện tại: ${fmt(a + b)}%.`, nav);
       if (!inRange(d.kpis.length, R.deptKpiCount)) I('err', sc, `Số KPI riêng của bộ phận phải từ ${R.deptKpiCount[0]}–${R.deptKpiCount[1]}`, `Hiện có ${d.kpis.length} KPI.`, nav);
       d.kpis.forEach(k => fieldChecks(k, sc, nav));
@@ -2103,9 +2106,9 @@
       if (!d) I('err', sc, 'Nhân sự chưa thuộc bộ phận nào', 'Gán nhân sự vào một bộ phận để cascade KPI.', nav);
       const a = sum(e.iidLinks.map(l => l.weight)), b = sum(e.deptLinks.map(l => l.weight)), c = sum(e.kpis.map(k => k.weight));
       const cnt = e.iidLinks.length + e.deptLinks.length + e.kpis.length;
-      if (!inRange(a, E.iid)) I('err', sc, `Tỷ trọng KPI IID phải trong ${E.iid[0]}–${E.iid[1]}%`, `Hiện tại: ${fmt(a)}%.`, nav);
-      if (!inRange(b, E.dept)) I('err', sc, `Tỷ trọng KPI Bộ phận phải trong ${E.dept[0]}–${E.dept[1]}%`, `Hiện tại: ${fmt(b)}%.`, nav);
-      if (!inRange(c, E.own)) I('err', sc, `Tỷ trọng KPI riêng phải trong ${E.own[0]}–${E.own[1]}%`, `Hiện tại: ${fmt(c)}%.`, nav);
+      if (!inRange(a, E.iid)) I('err', sc, `Tỷ trọng KPI IID ${fmtRuleReq(E.iid)}`, `Hiện tại: ${fmt(a)}%.`, nav);
+      if (!inRange(b, E.dept)) I('err', sc, `Tỷ trọng KPI Bộ phận ${fmtRuleReq(E.dept)}`, `Hiện tại: ${fmt(b)}%.`, nav);
+      if (!inRange(c, E.own)) I('err', sc, `Tỷ trọng KPI cá nhân ${fmtRuleReq(E.own)}`, `Hiện tại: ${fmt(c)}%.`, nav);
       if (Math.abs(a + b + c - 100) > .01) I('err', sc, 'Tổng tỷ trọng phải bằng 100%', `Hiện tại: ${fmt(a + b + c)}%.`, nav);
       if (cnt > E.maxKpi) I('err', sc, `Tối đa ${E.maxKpi} KPI / cá nhân`, `Hiện có ${cnt} KPI.`, nav);
       e.kpis.forEach(k => fieldChecks(k, sc, nav));
@@ -2269,7 +2272,7 @@
 
   function weightStat(label, val, range, extra = '') {
     const ok = range ? inRange(val, range) : Math.abs(val - 100) < .01;
-    const rng = range ? `${range[0]}–${range[1]}%` : '= 100%';
+    const rng = range ? fmtRange(range) : '= 100%';
     return `<div class="wstat">
       <div class="row small"><span class="muted">${label}</span><span class="spacer"></span><b>${fmt(val)}%</b><span class="tag ${ok ? 'good' : 'bad'}">${rng}</span></div>
       <div class="bar mt-s"><span style="width:${Math.min(val, 100)}%;background:${ok ? 'var(--g-brand)' : 'var(--red)'}"></span></div>${extra}
@@ -2979,7 +2982,7 @@
         <div class="grid g-4">
           ${weightStat('KPI Tổng IID', a, RULES.emp.iid)}
           ${weightStat('KPI Bộ phận', b, RULES.emp.dept)}
-          ${weightStat('KPI riêng', c, RULES.emp.own)}
+          ${weightStat('KPI cá nhân', c, RULES.emp.own)}
           <div class="wstat-stack">${weightStat('Tổng tỷ trọng', a + b + c, null)}${countStat('Số KPI', cnt, [0, RULES.emp.maxKpi])}</div>
         </div>
         <div class="mt">${itemsTable(groups, P, 'emp', e.id)}</div>
@@ -4332,7 +4335,7 @@
     </section>
     <section class="card mt">
       <div class="card-head" style="flex-wrap:wrap;gap:8px">
-        <h2>📐 Quy tắc tính điểm KPI</h2>
+        <h2>📐 Quy tắc tỷ trọng & tính điểm KPI</h2>
         <span class="tag good">Trần hoàn thành: tối đa ${RULES.cap}%</span>
       </div>
       <div class="small" style="display:grid;gap:8px;line-height:1.55">
@@ -4340,6 +4343,7 @@
         <div>2. <b>Điểm từng KPI (sau khi nhân hệ số)</b>: <code>Điểm KPI = Tỷ lệ hoàn thành (≤ ${RULES.cap}%) × Hệ số tỷ trọng (%)</code>. Các KPI chưa có kết quả thực tế trong kỳ được tính <b>0 điểm</b>.</div>
         <div>3. <b>Tổng điểm KPI Bộ phận / Cá nhân</b>: <code>Tổng điểm = Σ (Điểm từng KPI)</code> (tối đa ${RULES.cap} điểm khi tổng tỷ trọng = 100%).</div>
         <div>4. <b>Xếp loại tự động</b>: <b>A</b> (≥ 100%) · <b>B</b> (90 – &lt;100%) · <b>C</b> (75 – &lt;90%) · <b>D</b> (&lt; 75%).</div>
+        <div>5. <b>Cơ cấu tỷ trọng KPI</b>: <b>Bộ phận</b> (${fmtRangePlain(RULES.dept.iid)} KPI IID · ${fmtRangePlain(RULES.dept.dept)} KPI riêng, ${RULES.dept.deptKpiCount[0]}–${RULES.dept.deptKpiCount[1]} KPI) · <b>Cá nhân</b> (<b>${fmtRangePlain(RULES.emp.iid)}</b> KPI IID · <b>${fmtRangePlain(RULES.emp.dept)}</b> KPI Bộ phận · <b>${fmtRangePlain(RULES.emp.own)}</b> KPI cá nhân, tối đa ${RULES.emp.maxKpi} KPI), tổng 100%.</div>
       </div>
     </section>
     <section class="card mt">
@@ -6037,7 +6041,7 @@
   const readWeights = (fd, prefix) => [...fd.entries()].filter(([n, v]) => n.startsWith(prefix) && +v > 0).map(([n, v]) => ({ kpiId: n.slice(prefix.length), weight: +v }));
   const previewLine = (label, val, range) => {
     const ok = range ? inRange(val, range) : Math.abs(val - 100) < .01;
-    return `<div class="row"><span>${label}</span><span class="spacer"></span><b style="color:${ok ? 'var(--green)' : 'var(--red)'}">${fmt(val)}%</b><span class="muted small" style="min-width:70px;text-align:right">${range ? range[0] + '–' + range[1] + '%' : '= 100%'}</span></div>`;
+    return `<div class="row"><span>${label}</span><span class="spacer"></span><b style="color:${ok ? 'var(--green)' : 'var(--red)'}">${fmt(val)}%</b><span class="muted small" style="min-width:70px;text-align:right">${range ? fmtRange(range) : '= 100%'}</span></div>`;
   };
 
   function deptLinksModal(id) {
@@ -6079,9 +6083,9 @@
       : (eDepts[0] ? '– ' + esc(eDepts[0].name) : '');
     const own = sum(e.kpis.map(k => k.weight));
     openModal(`⚙ Liên kết KPI – ${e.name}`, `
-      <div class="field full"><b class="small">① Nhận từ KPI Tổng IID</b><span class="help">Quy định ${RULES.emp.iid[0]}–${RULES.emp.iid[1]}%</span></div>
+      <div class="field full"><b class="small">① Nhận từ KPI Tổng IID</b><span class="help">Quy định ${fmtRangePlain(RULES.emp.iid)}</span></div>
       ${weightInputs('i_', S.iid, e.iidLinks)}
-      <div class="field full"><b class="small">② Nhận từ KPI Bộ phận ${deptHeaderLabel}</b><span class="help">Quy định ${RULES.emp.dept[0]}–${RULES.emp.dept[1]}%</span></div>
+      <div class="field full"><b class="small">② Nhận từ KPI Bộ phận ${deptHeaderLabel}</b><span class="help">Quy định ${fmtRangePlain(RULES.emp.dept)}</span></div>
       ${eDepts.length ? weightInputs('d_', allDeptKpis, e.deptLinks) : '<div class="field full muted small">Nhân sự chưa thuộc bộ phận nào.</div>'}
       <div class="weight-preview" id="wp"></div>`,
     fd => {
@@ -6098,7 +6102,7 @@
       const iI = $$('input[name^="i_"]', f), dI = $$('input[name^="d_"]', f);
       const a = sum(iI.map(i => i.value)), b = sum(dI.map(i => i.value));
       const cnt = iI.filter(i => +i.value > 0).length + dI.filter(i => +i.value > 0).length + e.kpis.length;
-      $('#wp', f).innerHTML = previewLine('KPI Tổng IID', a, RULES.emp.iid) + previewLine('KPI Bộ phận', b, RULES.emp.dept) + previewLine('KPI riêng (hiện tại)', own, RULES.emp.own) + previewLine('Tổng', a + b + own, null) +
+      $('#wp', f).innerHTML = previewLine('KPI Tổng IID', a, RULES.emp.iid) + previewLine('KPI Bộ phận', b, RULES.emp.dept) + previewLine('KPI cá nhân (hiện tại)', own, RULES.emp.own) + previewLine('Tổng', a + b + own, null) +
         `<div class="row"><span>Số KPI</span><span class="spacer"></span><b style="color:${cnt <= RULES.emp.maxKpi ? 'var(--green)' : 'var(--red)'}">${cnt}</b><span class="muted small" style="min-width:70px;text-align:right">≤ ${RULES.emp.maxKpi}</span></div>`;
     });
   }
